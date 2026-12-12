@@ -1,0 +1,27 @@
+101 RCDATA "header.png"
+
+// Свойства файла мода: «Описание» и «Название продукта» в проводнике и диспетчере задач.
+#include <winver.h>
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "LeoniX Multiplayer"
+            VALUE "ProductName", "LeoniX Multiplayer"
+            VALUE "InternalName", "LeoniX Multiplayer"
+            VALUE "OriginalFilename", "LeoniX Multiplayer.dll"
+            VALUE "FileVersion", "0.1B"
+            VALUE "ProductVersion", "0.1B"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
