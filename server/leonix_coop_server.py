@@ -262,8 +262,8 @@ def clean(raw, limit):
 # Настройки синхронизации копий — один постоянный набор №1043, его получает каждый игрок. Порядок значений — как TuneId
 # в моде: delay_min, jitter_k, predict_car, walk_glide, blend_time, car_gain, car_bias, car_snap, near_rate, walk_lead,
 # walk_stuck, walk_pull.
-SYNC_SET = 1043
-SYNC_VALUES = (0.07, 1.5, 0.05, 0.3, 0.45, 1.1, 0.0, 3.5, 10.0, 0.28, 1.9, 7.0)
+SYNC_SET = 1044
+SYNC_VALUES = (0.06, 2.0, 0.16, 0.3, 0.25, 3.0, 0.0, 3.5, 30.0, 0.28, 1.9, 7.0)
 
 
 def sync_packet(sid):

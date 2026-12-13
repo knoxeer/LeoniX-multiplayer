@@ -22,7 +22,8 @@ static std::atomic<bool> typing{false};
 namespace {
 std::atomic<int> hidden_key{0};
 constexpr int PANEL_KEY = VK_F9;  // спрятана всегда
-bool hidden(int vk) { return vk && (vk == PANEL_KEY || vk == hidden_key); }
+constexpr int REPLAY_KEY = VK_F10;  // тоже: ею мод запускает повтор маршрута ботом
+bool hidden(int vk) { return vk && (vk == PANEL_KEY || vk == REPLAY_KEY || vk == hidden_key); }
 std::atomic<bool> hid_async{false}, hid_raw{false};
 using AsyncKeyFn = SHORT(WINAPI*)(int);
 using RawDataFn = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);

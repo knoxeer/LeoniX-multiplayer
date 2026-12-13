@@ -20,7 +20,7 @@ enum Packet : uint8_t { P_CREATE = 1, P_JOIN = 2, P_DATA = 3, P_PING = 4, P_LEAV
                         P_WHERE = 0x0D, P_NEAR = 0x0E, P_CLAIM = 0x0F, P_REPORT = 0x10,
                         P_WELCOME = 0x81, P_ERROR = 0x82, P_ROSTER = 0x83, P_PONG = 0x84, P_OWNER = 0x8F, P_TUNE = 0x90 };
 constexpr ULONG ITERATIONS = 20000;
-constexpr size_t TAG = 16, BLOB_HEAD = 12, QUEUE_MAX = 256;
+constexpr size_t TAG = 16, BLOB_HEAD = 12, QUEUE_MAX = 512;
 
 template <class T> void put(std::string& out, T value) { out.append(reinterpret_cast<const char*>(&value), sizeof value); }
 template <class T> bool take(const std::string& in, size_t& at, T* value)
@@ -257,10 +257,17 @@ std::string encode_compact(const PlayerState& s, bool key)
     return out;
 }
 
+std::string encode_motion(const PlayerState& state, bool key)
+{
+    // Reuse KIND_STATE: older clients already understand it. No wire version change.
+    if (state.flags & FLAG_VEHICLE) return encode_state(state);
+    return encode_compact(state, key);
+}
+
 bool needs_key(const PlayerState& now, const PlayerState& sent)
 {
     return now.ped_model != sent.ped_model || now.car_model != sent.car_model || now.nick != sent.nick ||
-           ((now.flags ^ sent.flags) & FLAG_VEHICLE);
+           ((now.flags ^ sent.flags) & (FLAG_VEHICLE | FLAG_DRIVER)) || now.car_id != sent.car_id || now.car_epoch != sent.car_epoch;
 }
 bool state_changed(const PlayerState& now, const PlayerState& sent)
 {
@@ -275,7 +282,9 @@ bool state_changed(const PlayerState& now, const PlayerState& sent)
     };
     if (now.flags & FLAG_VEHICLE)
         return moved(now.car_pos, sent.car_pos) || turned(now.car_rot[0], sent.car_rot[0]) || turned(now.car_rot[1], sent.car_rot[1]) ||
-               turned(now.car_rot[2], sent.car_rot[2]);
+               turned(now.car_rot[2], sent.car_rot[2]) ||
+               std::fabs(now.car_vel[0] - sent.car_vel[0]) > .15f || std::fabs(now.car_vel[1] - sent.car_vel[1]) > .15f ||
+               std::fabs(now.car_vel[2] - sent.car_vel[2]) > .15f;
     return moved(now.pos, sent.pos) || turned(now.heading, sent.heading) || std::fabs(now.speed - sent.speed) > 0.1f;
 }
 bool send_due(double now, double last, double interval, double frame)
@@ -292,7 +301,9 @@ double send_interval(float nearest, bool changed)
 {
     if (!changed) return 0.5;
     if (nearest < 150) return 1.0 / tuned(TUNE_NEAR_RATE);  // рядом — до 30 кадров в секунду (не больше FPS: один кадр игры — одно состояние)
-    if (nearest < 500) return 0.2;
+    if (nearest < 250) return 1.0 / std::min(20.f, tuned(TUNE_NEAR_RATE));
+    if (nearest < 424) return 0.1;
+    if (nearest < 800) return 0.2;
     return 0.5;
 }
 
@@ -1270,287 +1281,6 @@ void predict(const float pos[3], const float vel[3], double age, bool vertical, 
     out[1] = pos[1] + vel[1] * ahead;
     out[2] = vertical ? pos[2] + vel[2] * ahead : pos[2];
 }
-namespace {
-float lerp(float a, float b, float t) { return a + (b - a) * t; }
-// Угол в градусах по кратчайшей дуге: 350° → 10° идёт через 0°, а не назад через 180°.
-float lerp_angle(float a, float b, float t)
-{
-    float d = std::fmod(b - a, 360.f);
-    if (d > 180.f) d -= 360.f;
-    if (d < -180.f) d += 360.f;
-    return a + d * t;
-}
-float wrap_angle(float a)
-{
-    a = std::fmod(a + 180.f, 360.f);
-    if (a < 0) a += 360.f;
-    return a - 180.f;
-}
-// Вращение игры (порядок 2): R = Rz(z) · Rx(x) · Ry(y), углы в градусах; x — наклон вперёд, y — крен, z — курс.
-struct Quat {
-    double w, x, y, z;
-};
-Quat mul(const Quat& a, const Quat& b)
-{
-    return {a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z, a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w};
-}
-Quat from_euler(const float rot[3])
-{
-    constexpr double HALF = 3.14159265358979323846 / 360.0;
-    const Quat qx{std::cos(rot[0] * HALF), std::sin(rot[0] * HALF), 0, 0};
-    const Quat qy{std::cos(rot[1] * HALF), 0, std::sin(rot[1] * HALF), 0};
-    const Quat qz{std::cos(rot[2] * HALF), 0, 0, std::sin(rot[2] * HALF)};
-    return mul(mul(qz, qx), qy);
-}
-void to_euler(const Quat& q, float rot[3])
-{
-    constexpr double DEG = 180.0 / 3.14159265358979323846;
-    // Нужные элементы матрицы поворота: R21 = sin x, R20 = −cos x sin y, R22 = cos x cos y, R01 = −sin z cos x, R11 = cos z cos x.
-    const double r21 = 2 * (q.y * q.z + q.w * q.x), r20 = 2 * (q.x * q.z - q.w * q.y), r22 = 1 - 2 * (q.x * q.x + q.y * q.y);
-    const double r01 = 2 * (q.x * q.y - q.w * q.z), r11 = 1 - 2 * (q.x * q.x + q.z * q.z);
-    rot[0] = static_cast<float>(std::asin(std::clamp(r21, -1.0, 1.0)) * DEG);
-    rot[1] = static_cast<float>(std::atan2(-r20, r22) * DEG);
-    rot[2] = static_cast<float>(std::atan2(-r01, r11) * DEG);
-}
-}  // namespace
-
-void rotation_slerp(const float from[3], const float to[3], float t, float out[3])
-{
-    Quat a = from_euler(from), b = from_euler(to);
-    double dot = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
-    if (dot < 0) b = {-b.w, -b.x, -b.y, -b.z}, dot = -dot;  // кратчайший путь
-    double ka = 1 - t, kb = t;
-    if (dot < 0.9995) {
-        const double angle = std::acos(std::clamp(dot, -1.0, 1.0)), sine = std::sin(angle);
-        ka = std::sin((1 - t) * angle) / sine;
-        kb = std::sin(t * angle) / sine;
-    }
-    Quat q{ka * a.w + kb * b.w, ka * a.x + kb * b.x, ka * a.y + kb * b.y, ka * a.z + kb * b.z};
-    const double norm = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
-    if (norm < 1e-9) {
-        for (int i = 0; i < 3; ++i) out[i] = to[i];
-        return;
-    }
-    q = {q.w / norm, q.x / norm, q.y / norm, q.z / norm};
-    to_euler(q, out);
-}
-
-namespace {
-// Кривая Эрмита: проходит через оба снимка с их скоростями — машина не «ломается» на поворотах между снимками.
-float hermite(float p0, float v0, float p1, float v1, float span, float t)
-{
-    const float t2 = t * t, t3 = t2 * t;
-    return (2 * t3 - 3 * t2 + 1) * p0 + (t3 - 2 * t2 + t) * span * v0 + (-2 * t3 + 3 * t2) * p1 + (t3 - t2) * span * v1;
-}
-bool same_car(const PlayerState& a, const PlayerState& b)
-{
-    return (a.flags & FLAG_VEHICLE) && (b.flags & FLAG_VEHICLE) && a.car_model == b.car_model;
-}
-void pose_of(const PlayerState& s, Pose* out)
-{
-    for (int i = 0; i < 3; ++i) {
-        out->pos[i] = s.pos[i];
-        out->car_pos[i] = s.car_pos[i];
-        out->car_rot[i] = s.car_rot[i];
-        out->car_vel[i] = s.car_vel[i];
-        out->vel[i] = 0;
-    }
-    out->heading = s.heading;
-    out->speed = s.speed;
-    out->in_car = (s.flags & FLAG_VEHICLE) != 0;
-}
-}  // namespace
-
-void Interpolator::reset() { *this = Interpolator(); }
-
-double Interpolator::target_delay() const
-{
-    // Интервал между кадрами плюс запас на неровность прихода: при 15 кадрах/с и ровной сети ≈ 0.08 с.
-    return std::clamp(interval_ + tuned(TUNE_JITTER_K) * jitter_ + 0.01, static_cast<double>(tuned(TUNE_DELAY_MIN)), DELAY_MAX);
-}
-
-bool Interpolator::push(const PlayerState& state, uint32_t sent_ms, double arrived)
-{
-    // Часы друга прыгнули больше чем на 10 с (перезапуск игры, другой компьютер под тем же номером): начинаем заново.
-    if (started_ && std::abs(static_cast<int32_t>(sent_ms - last_ms_)) > 10000) reset();
-    if (!started_) {
-        started_ = true;
-        base_ = 0;
-        last_ms_ = sent_ms;
-    }
-    // Развёртка 32-битных часов: разница со знаком переживает переход через 0.
-    const int32_t step = static_cast<int32_t>(sent_ms - last_ms_);
-    const double sent = base_ + step / 1000.0;
-    if (step > 0) {
-        base_ = sent;
-        last_ms_ = sent_ms;
-    }
-    if (!frames_.empty() && sent <= frames_.front().sent) return false;
-    for (const auto& frame : frames_)
-        if (frame.sent == sent) return false;
-    // Смещение часов: самый быстрый путь за последние кадры. Задержка в очередях сети к нему добавляется сверху.
-    offsets_.push_back(arrived - sent);
-    if (offsets_.size() > 64) offsets_.erase(offsets_.begin());
-    const double fastest = *std::min_element(offsets_.begin(), offsets_.end());
-    if (frames_.empty()) offset_ = fastest;
-    else {
-        const double late = std::max(0.0, (arrived - sent) - fastest);
-        jitter_ += (late - jitter_) / 8;  // как в RFC 3550: сглаживание 1/8
-        offset_ = fastest;
-        const double gap = sent - frames_.back().sent;
-        if (gap > 0.005 && gap < 0.5) interval_ += (gap - interval_) / 8;
-    }
-    Frame frame{sent, state};
-    auto at = std::upper_bound(frames_.begin(), frames_.end(), sent, [](double t, const Frame& f) { return t < f.sent; });
-    frames_.insert(at, std::move(frame));
-    if (frames_.size() > KEEP) frames_.erase(frames_.begin());
-    return true;
-}
-
-// Копия шла наугад, а потом пришли настоящие кадры: точка, по которой её надо вести, прыгает назад. Вместо
-// прыжка запоминаем разницу между тем, где копия была (плюс шаг по скорости), и новой точкой, и гасим её
-// за BLEND_TIME. В обычном движении поправки нет — копия идёт точно по кадрам. Больше BLEND_MAX — переносим сразу.
-bool Interpolator::sample(double now, double dt, Pose* out)
-{
-    if (!sample_raw(now, dt, out)) return false;
-    const bool car = out->in_car;
-    const double newest = frames_.back().sent;
-    const bool fresh = newest != newest_;
-    newest_ = newest;
-    const float step = static_cast<float>(std::clamp(dt, 0.0, 0.1));
-    const float fade = std::exp(-step / tuned(TUNE_BLEND_TIME));
-    if (!shown_ || car != shown_car_) {
-        for (float& v : fix_pos_) v = 0;
-        for (float& v : fix_rot_) v = 0;
-        fix_heading_ = 0;
-    } else {
-        for (int i = 0; i < 3; ++i) fix_pos_[i] *= fade, fix_rot_[i] *= fade;
-        fix_heading_ *= fade;
-        if (shown_extra_ && fresh) {
-            float gap = 0;
-            float want[3];
-            for (int i = 0; i < 3; ++i) {
-                want[i] = shown_pos_[i] + out->vel[i] * step - out->pos[i];
-                gap += want[i] * want[i];
-            }
-            if (std::sqrt(gap) < BLEND_MAX) {
-                for (int i = 0; i < 3; ++i) fix_pos_[i] = want[i];
-                fix_heading_ = lerp_angle(out->heading, shown_heading_, 1.f) - out->heading;
-                for (int i = 0; i < 3; ++i) fix_rot_[i] = lerp_angle(out->car_rot[i], shown_rot_[i], 1.f) - out->car_rot[i];
-            } else {
-                for (int i = 0; i < 3; ++i) fix_pos_[i] = fix_rot_[i] = 0;
-                fix_heading_ = 0;
-            }
-        }
-    }
-    for (int i = 0; i < 3; ++i) {
-        out->pos[i] += fix_pos_[i];
-        out->car_rot[i] = wrap_angle(out->car_rot[i] + fix_rot_[i]);
-        shown_pos_[i] = out->pos[i];
-        shown_rot_[i] = out->car_rot[i];
-    }
-    out->heading = out->heading + fix_heading_;
-    if (out->heading < 0) out->heading += 360.f;
-    if (out->heading >= 360.f) out->heading -= 360.f;
-    shown_heading_ = out->heading;
-    shown_extra_ = out->extrapolated;
-    shown_car_ = car;
-    shown_ = true;
-    return true;
-}
-
-bool Interpolator::sample_raw(double now, double dt, Pose* out)
-{
-    if (frames_.empty()) return false;
-    // Задержка меняется плавно (до 5% времени): копия не дёргается при её подстройке.
-    const double target = target_delay();
-    // Поправка часов тоже плавная: применённая разом, она двигает всю цель скачком (20 мс на 35 м/с — это 0,7 м).
-    // Разница больше четверти секунды — это уже не дрожание сети, берём сразу.
-    if (!sampled_) delay_ = target, used_offset_ = offset_;
-    else {
-        const double limit = 0.05 * std::max(dt, 0.0);
-        delay_ += std::clamp(target - delay_, -limit, limit);
-        if (std::fabs(offset_ - used_offset_) > 0.25) used_offset_ = offset_;
-        else used_offset_ += std::clamp(offset_ - used_offset_, -limit, limit);
-    }
-    sampled_ = true;
-    const double at = now - used_offset_ - delay_;  // момент на часах отправителя, который показываем
-    // Старые кадры, которые уже не понадобятся, убираем. Слева оставляем два: один — опора, второй — для
-    // касательной кривой пешехода.
-    while (frames_.size() > 3 && frames_[2].sent <= at) frames_.erase(frames_.begin());
-    const Frame& first = frames_.front();
-    if (frames_.size() == 1 || at <= first.sent) {
-        pose_of(first.state, out);
-        out->extrapolated = false;
-        if (at > first.sent) {
-            // Один кадр и время ушло вперёд: продолжаем по скорости машины (у пешехода скорости нет).
-            const float ahead = static_cast<float>(std::min(at - first.sent, static_cast<double>(tuned(TUNE_PREDICT_CAR))));
-            for (int i = 0; i < 3; ++i) out->car_pos[i] += first.state.car_vel[i] * ahead;
-            out->extrapolated = true;
-        }
-        return true;
-    }
-    // Пара кадров вокруг показываемого момента; новее последнего ничего нет — два последних, и продолжаем по ним.
-    size_t ia = 0;
-    while (ia + 2 < frames_.size() && frames_[ia + 1].sent <= at) ++ia;
-    const Frame* a = &frames_[ia];
-    const Frame* b = &frames_[ia + 1];
-    const bool beyond = at > b->sent;
-    const float span = static_cast<float>(b->sent - a->sent);
-    const double clamped = beyond ? std::min(at, b->sent + static_cast<double>(tuned(TUNE_PREDICT_CAR))) : at;
-    const float t = static_cast<float>((clamped - a->sent) / span);  // 0..1 между кадрами, >1 — продолжение
-    const auto& sa = a->state;
-    const auto& sb = b->state;
-    pose_of(sb, out);
-    out->extrapolated = beyond && at > b->sent;
-    const bool walk = span > 0.005f && span < 1.f;
-    // Пешеход — по кривой Эрмита с касательными по соседним кадрам (Катмулл — Ром для неравных промежутков):
-    // на поворотах копия идёт дугой, а не ломаной. Соседа нет — касательная по самой паре, то есть прямая.
-    auto tangent = [&](size_t k, int i) {
-        const size_t lo = k > 0 ? k - 1 : k, hi = k + 1 < frames_.size() ? k + 1 : k;
-        const double gap = frames_[hi].sent - frames_[lo].sent;
-        if (hi == lo || gap <= 0.005 || gap > 1.0) return 0.f;
-        return static_cast<float>((frames_[hi].state.pos[i] - frames_[lo].state.pos[i]) / gap);
-    };
-    const bool same_place = !((sa.flags ^ sb.flags) & FLAG_VEHICLE);
-    // Наугад пешеход не идёт прямо с полной скоростью, а плавно тормозит: путь v·τ·(1 − e^(−Δt/τ)) — не дальше v·τ.
-    // Пешеход наугад — недолго: он поворачивает резко, и прямая быстро уводит копию не туда.
-    const float walk_glide = tuned(TUNE_WALK_GLIDE);
-    const float glide = beyond ? walk_glide * (1.f - std::exp(-(t - 1) * span / walk_glide)) : 0.f;
-    for (int i = 0; i < 3; ++i) {
-        out->vel[i] = walk ? (sb.pos[i] - sa.pos[i]) / span : 0.f;
-        if (beyond) out->pos[i] = sb.pos[i] + out->vel[i] * glide;
-        else if (walk && same_place) out->pos[i] = hermite(sa.pos[i], tangent(ia, i), sb.pos[i], tangent(ia + 1, i), span, t);
-        else out->pos[i] = lerp(sa.pos[i], sb.pos[i], t);
-    }
-    if (!beyond) {
-        out->heading = lerp_angle(sa.heading, sb.heading, t);
-        out->speed = lerp(sa.speed, sb.speed, t);
-    }
-    if (same_car(sa, sb)) {
-        for (int i = 0; i < 3; ++i) {
-            if (beyond) out->car_pos[i] = sb.car_pos[i] + sb.car_vel[i] * (t - 1) * span;
-            else {
-                out->car_pos[i] = hermite(sa.car_pos[i], sa.car_vel[i], sb.car_pos[i], sb.car_vel[i], span, t);
-                out->car_vel[i] = lerp(sa.car_vel[i], sb.car_vel[i], t);
-            }
-        }
-        // Вращение — через кватернионы: кратчайший поворот между кадрами, без кувырков на переворотах и прыжках.
-        // Дальше последнего кадра поворот продолжается с той же скоростью вращения (раньше он замирал, и с приходом
-        // кадра машина рывком доворачивалась).
-        if (!beyond || walk) rotation_slerp(sa.car_rot, sb.car_rot, t, out->car_rot);
-    } else if (!beyond && t < 1 && ((sa.flags ^ sb.flags) & FLAG_VEHICLE)) {
-        // Сел в машину или вышел: машину до следующего кадра оставляем как была, без смешивания.
-        for (int i = 0; i < 3; ++i) {
-            out->car_pos[i] = sa.car_pos[i];
-            out->car_rot[i] = sa.car_rot[i];
-            out->car_vel[i] = sa.car_vel[i];
-        }
-    }
-    return true;
-}
-
 void RttHistory::add(double now, int rtt)
 {
     if (rtt < 0 || now < next_) return;
@@ -1639,11 +1369,11 @@ bool claim_wins(uint16_t epoch_a, int member_a, uint16_t epoch_b, int member_b)
 namespace {
 const TuneRange TUNE_TABLE[TUNE_COUNT] = {
     {"delay_min", 0.05f, 0.03f, 0.15f},   {"jitter_k", 2.5f, 1.f, 4.f},       {"predict_car", 0.25f, 0.05f, 0.5f},
-    {"walk_glide", 0.12f, 0.03f, 0.3f},   {"blend_time", 0.2f, 0.05f, 0.5f},  {"car_gain", 1.8f, 0.5f, 3.f},
+    {"walk_glide", 0.12f, 0.03f, 0.3f},   {"blend_time", 0.2f, 0.05f, 0.5f},  {"car_gain", 3.f, 0.5f, 3.f},
     {"car_bias", 0.8f, 0.f, 1.5f},        {"car_snap", 4.f, 3.f, 10.f},       {"near_rate", 30.f, 10.f, 30.f},
     {"walk_lead", 0.4f, 0.1f, 0.8f},      {"walk_stuck", 1.5f, 0.5f, 3.f},    {"walk_pull", 8.f, 2.f, 15.f},
 };
-float tune_now[TUNE_COUNT] = {0.05f, 2.5f, 0.25f, 0.12f, 0.2f, 1.8f, 0.8f, 4.f, 30.f, 0.4f, 1.5f, 8.f};
+float tune_now[TUNE_COUNT] = {0.05f, 2.5f, 0.25f, 0.12f, 0.2f, 3.f, 0.8f, 4.f, 30.f, 0.4f, 1.5f, 8.f};
 uint32_t tune_set_now = 0;
 }  // namespace
 
@@ -1666,134 +1396,9 @@ void set_tuning(const std::vector<std::pair<uint8_t, float>>& values, uint32_t s
     tune_set_now = set;
 }
 
-bool same_ride(const float seen[3], const float real[3], float speed, bool seated)
-{
-    const float dx = seen[0] - real[0], dy = seen[1] - real[1], dz = seen[2] - real[2];
-    const float limit = 6.f + 0.8f * std::clamp(speed, 0.f, 100.f);
-    return std::sqrt(dx * dx + dy * dy + dz * dz) < (seated ? 2.f * limit + 4.f : limit);
-}
-bool car_beyond_physics(bool was_beyond, float distance) { return distance > (was_beyond ? PHYSICS_ENTER : PHYSICS_LEAVE); }
-bool car_stalled(CarStall& s, const float current[3], float asked_speed, bool on_wheels, double now, float dt)
-{
-    if (now < s.until) {
-        s.seen = false;
-        return true;
-    }
-    const float moved = std::sqrt((current[0] - s.last[0]) * (current[0] - s.last[0]) + (current[1] - s.last[1]) * (current[1] - s.last[1]) +
-                                  (current[2] - s.last[2]) * (current[2] - s.last[2]));
-    const bool hangs = s.seen && !on_wheels && asked_speed > 3.f && moved < 0.05f * asked_speed * dt;
-    s.still = hangs ? s.still + dt : 0.f;
-    s.seen = true;
-    for (int i = 0; i < 3; ++i) s.last[i] = current[i];
-    if (s.still < STALL_AFTER) return false;
-    s.still = 0;
-    s.seen = false;
-    s.until = now + STALL_HOLD;
-    return true;
-}
 double motion_step(double wall, double game)
 {
     return game > 0 && std::fabs(game - wall) <= std::max(0.3 * wall, 0.02) ? game : wall;
-}
-float car_snap_distance(float speed) { return tuned(TUNE_CAR_SNAP) + 0.2f * std::max(speed, 0.f); }
-
-DriveCommand car_drive(CarDrive& d, const float target[3], const float target_velocity[3], const float current[3], double now, float dt)
-{
-    DriveCommand out;
-    dt = std::clamp(dt, 0.001f, DRIVE_STEP_MAX);
-    float error[3];
-    for (int i = 0; i < 3; ++i) error[i] = target[i] - current[i];
-    const float flat = std::hypot(error[0], error[1]);
-    out.error = std::sqrt(flat * flat + error[2] * error[2]);
-    // Скорость, с которой ехать до следующего кадра: присланная на этот момент плюс половина её изменения за кадр —
-    // иначе на повороте команда отстаёт на кадр и копию выносит наружу. Кадры кончились и цель замерла, а присланная
-    // скорость ещё большая — копия плавно, за 0.3 с, сбрасывает ход: не уезжает вперёд и не встаёт колом.
-    float feed[3] = {target_velocity[0], target_velocity[1], target_velocity[2]};
-    if (d.started) {
-        const float sent_now = std::hypot(target_velocity[0], target_velocity[1]);
-        const float moved = std::hypot(target[0] - d.last_target[0], target[1] - d.last_target[1]) / dt;
-        const bool frozen = sent_now > 1.f && moved < 0.5f * sent_now;
-        d.pace = std::clamp(d.pace + (frozen ? -dt / 0.35f : dt / 0.25f), 0.f, 1.f);
-        for (int i = 0; i < 3; ++i) {
-            const float change = target_velocity[i] - d.last_velocity[i];
-            if (!frozen) {
-                if (std::fabs(change) < 1.f + 30.f * dt) feed[i] += 0.5f * change;
-                // На 70% берём то, как цель правда сдвинулась за кадр: присланная скорость и путь цели расходятся, и
-                // на большой скорости копия отставала на метры (прогон записи из игры: 1,7 м → 0,6 м).
-                // Сразу после затора цель догоняет рывком — тогда по пути не меряем (пока pace не вернулся к 1).
-                const float rate = (target[i] - d.last_target[i]) / dt;
-                if (d.pace >= 1.f && std::fabs(rate - feed[i]) < 8.f + 0.25f * sent_now)
-                    feed[i] += DRIVE_PATH_SHARE * (rate - feed[i]);
-            }
-            feed[i] *= d.pace;
-        }
-    }
-    const float speed = std::hypot(feed[0], feed[1]);
-    // Что игра сделала с нашей прошлой командой: долго не проезжаем и близко — копию что-то держит или толкнуло.
-    // Среднее за ~0.2 с: один неровный кадр (при 13 FPS это обычное дело) ударом не считается.
-    if (d.started && d.command_valid) {
-        const float blend = -std::expm1(-dt / 0.2f);
-        for (int i = 0; i < 2; ++i) d.lost[i] += blend * (d.command[i] - (current[i] - d.last_pos[i]) / dt - d.lost[i]);
-        if (std::hypot(d.lost[0], d.lost[1]) > 4.f + 0.3f * speed) d.contact_until = now + CONTACT_HOLD;
-    }
-    out.contact = now < d.contact_until;
-    const bool first = !d.started;
-    d.started = true;
-    for (int i = 0; i < 3; ++i) d.last_pos[i] = current[i], d.last_target[i] = target[i], d.last_velocity[i] = target_velocity[i];
-
-    auto stop = [&] {
-        d.carry[0] = d.carry[1] = 0;
-        d.lost[0] = d.lost[1] = 0;
-        d.command_valid = false;
-    };
-    const bool far_off = flat > car_snap_distance(speed) || std::fabs(error[2]) > 3.f;
-    if (first || (far_off && now - d.snapped_at >= SNAP_PAUSE)) {
-        out.place = true;
-        out.snap = !first;
-        if (!first) d.snapped_at = now;
-        d.resting = false;
-        d.contact_until = 0;
-        out.contact = false;
-        for (int i = 0; i < 3; ++i) out.velocity[i] = target_velocity[i], d.last_pos[i] = target[i];
-        stop();
-        return out;
-    }
-    const float sent = std::hypot(target_velocity[0], target_velocity[1]);
-    if (d.resting) {
-        if (std::max(speed, sent) > REST_LEAVE_SPEED || flat > REST_LEAVE_GAP || std::fabs(error[2]) > 0.8f) d.resting = false;
-    } else if (sent < REST_ENTER_SPEED && speed < REST_ENTER_SPEED && flat < REST_ENTER_GAP && std::fabs(error[2]) < 0.4f) {
-        d.resting = true;
-        out.place = true;  // один раз ставим ровно и дальше не трогаем
-        for (int i = 0; i < 3; ++i) d.last_pos[i] = target[i];
-    }
-    if (d.resting) {
-        out.rest = true;
-        stop();
-        return out;
-    }
-    // На очень длинном кадре поправка не больше 0.8 ошибки за кадр, иначе копию проносит мимо цели.
-    // После затора (pace < 1) догоняем мягче, чтобы возврат не выглядел рывком.
-    const float wanted = d.pace < 1.f ? 1.8f : DRIVE_GAIN;
-    const float gain = std::min(wanted, 0.8f / dt) * (out.contact ? 0.35f : 1.f);
-    const float limit = out.contact ? 2.f : 4.f + 0.25f * speed;
-    // Накопленная поправка добирает то, что игра недодаёт постоянно (трение, тормоза). Считается вдоль и поперёк
-    // хода, поэтому поворачивается вместе с машиной. Копим только на ходу, при малой ошибке и без ударов.
-    float along[2] = {1, 0};
-    if (speed > 1.f) along[0] = feed[0] / speed, along[1] = feed[1] / speed;
-    const float side[2] = {-along[1], along[0]};
-    const float gap[2] = {error[0] * along[0] + error[1] * along[1], error[0] * side[0] + error[1] * side[1]};
-    for (int i = 0; i < 2; ++i) {
-        if (out.contact) d.carry[i] = 0;
-        else if (flat > 2.f || speed <= 1.f) d.carry[i] *= std::exp(-3.f * dt);
-        else d.carry[i] = std::clamp(d.carry[i] + tuned(TUNE_CAR_BIAS) * gap[i] * dt, -3.f, 3.f);
-    }
-    for (int i = 0; i < 3; ++i) {
-        out.velocity[i] = feed[i] + std::clamp(gain * error[i], -limit, limit);
-        if (i < 2) out.velocity[i] += along[i] * d.carry[0] + side[i] * d.carry[1];
-        d.command[i] = out.velocity[i];
-    }
-    d.command_valid = true;
-    return out;
 }
 uint64_t loss_gap(uint64_t previous, uint64_t next)
 {
@@ -1829,8 +1434,16 @@ void Link::send(const std::string& plain, bool nearby)
     std::lock_guard<std::mutex> guard(lock_);
     if (status_.state != State::Online) return;
     if (outgoing_.size() >= 64) {
-        outgoing_.pop_front();
+        auto expendable = [](const std::string& p) {
+            if (p.empty()) return false;
+            const auto k = static_cast<uint8_t>(p[0]);
+            return k == KIND_BODY || k == KIND_STATE || (k == KIND_COMPACT && p.size() > 1 && !(static_cast<uint8_t>(p[1]) & COMPACT_KEY));
+        };
+        auto old = std::find_if(outgoing_.begin(), outgoing_.end(), [&](const auto& p) { return p.second && expendable(p.first); });
         ++status_.traffic.queue_drops;
+        if (old != outgoing_.end()) outgoing_.erase(old);
+        else if (nearby && expendable(plain)) return;
+        else outgoing_.pop_front(); // bounded queue; reliable events retry separately
     }
     outgoing_.push_back({plain, nearby});
 }
@@ -1915,6 +1528,10 @@ void Link::run()
         if (sock != INVALID_SOCKET) closesocket(sock);
         return finish(ERR_SOCKET);
     }
+    // Large enough for bursts; OS may clamp the requested sizes.
+    int socket_buffer = 1024 * 1024;
+    setsockopt(sock, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&socket_buffer), sizeof socket_buffer);
+    setsockopt(sock, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&socket_buffer), sizeof socket_buffer);
     Cipher cipher;
     uint32_t epoch = 0;
     if (!cipher.init(key_) || !random_bytes(&epoch, sizeof epoch)) {
@@ -1930,7 +1547,12 @@ void Link::run()
     // Кадры движения (NEAR) — отдельный поток со своим счётчиком: сервер пропускает часть из них дальним
     // игрокам, и эти пропуски не должны считаться потерями и мешать проверке повторов основного потока.
     const uint32_t near_epoch = epoch ^ 0x80000000u;
-    struct Peer { uint32_t epoch = 0; uint64_t counter = 0; };
+    struct Peer {
+        uint32_t epoch = 0;
+        uint64_t counter = 0, seen_mask = 0;
+        bool started = false;
+        std::deque<uint32_t> retired;
+    };
     Peer peers[256], near_peers[256];
     int member = 0;
     bool online = false;
@@ -1973,7 +1595,7 @@ void Link::run()
                 std::lock_guard<std::mutex> guard(lock_);
                 pending.swap(outgoing_);
                 control.swap(control_);
-                if (where_set_ && now - where_at >= 1000) {
+                if (where_set_ && now - where_at >= 250) {
                     where_due = true;
                     std::copy(where_, where_ + 3, place);
                     where_at = now;
@@ -2006,7 +1628,7 @@ void Link::run()
         fd_set readable;
         FD_ZERO(&readable);
         FD_SET(sock, &readable);
-        timeval wait{0, 15000};
+        timeval wait{0, 2000};
         if (select(0, &readable, nullptr, nullptr, &wait) <= 0) continue;
         for (;;) {
             u_long available = 0;
@@ -2126,18 +1748,45 @@ void Link::run()
                 std::string plain;
                 if (!cipher.open(packet.substr(0, at), packet.substr(at), &their_epoch, &their_counter, &plain)) { ++traffic.dropped; continue; }
                 auto& peer = kind == P_NEAR ? near_peers[from] : peers[from];
-                // Повтор или старый пакет того же подключения отбрасывается; новое подключение (epoch) начинает счёт заново.
-                if (peer.epoch == their_epoch && their_counter <= peer.counter) { ++traffic.dropped; continue; }
-                // В потоке кадров движения большие пропуски — это сервер прореживает кадры дальнему игроку, не потери.
-                const uint64_t gap = peer.epoch == their_epoch ? loss_gap(peer.counter, their_counter) : 0;
-                if (kind == P_DATA || gap <= 3) traffic.lost += gap;
-                peer = {their_epoch, their_counter};
+                // Authenticate first, then accept a bounded reordering window for self-contained car snapshots.
+                // Compact packets depend on previous metadata and must remain strictly ordered.
+                const bool full_car = plain.size() > 1 && static_cast<uint8_t>(plain[0]) == KIND_STATE &&
+                                      (static_cast<uint8_t>(plain[1]) & FLAG_VEHICLE);
+                bool reordered = false;
+                if (!peer.started || peer.epoch != their_epoch) {
+                    if (std::find(peer.retired.begin(), peer.retired.end(), their_epoch) != peer.retired.end()) { ++traffic.dropped; continue; }
+                    if (peer.started) {
+                        peer.retired.push_back(peer.epoch);
+                        if (peer.retired.size() > 8) peer.retired.pop_front();
+                    }
+                    peer.started = true; peer.epoch = their_epoch; peer.counter = their_counter; peer.seen_mask = 1;
+                } else if (their_counter <= peer.counter) {
+                    const uint64_t back = peer.counter - their_counter;
+                    if (kind != P_NEAR || !full_car || back >= 64 || (peer.seen_mask & (uint64_t{1} << back))) {
+                        ++traffic.dropped; continue;
+                    }
+                    peer.seen_mask |= uint64_t{1} << back;
+                    reordered = true;
+                } else {
+                    const uint64_t gap = loss_gap(peer.counter, their_counter);
+                    if (kind == P_DATA || gap <= 3) traffic.lost += gap; // estimated gaps, not final loss
+                    const uint64_t shift = their_counter - peer.counter;
+                    peer.seen_mask = shift >= 64 ? 1 : (peer.seen_mask << shift) | 1;
+                    peer.counter = their_counter;
+                }
                 std::lock_guard<std::mutex> guard(lock_);
                 if (incoming_.size() >= QUEUE_MAX) {
-                    incoming_.pop_front();
+                    auto old = std::find_if(incoming_.begin(), incoming_.end(), [](const Message& m) {
+                        if (m.data.empty()) return false;
+                        const auto k = static_cast<uint8_t>(m.data[0]);
+                        return k == KIND_STATE || k == KIND_BODY || (k == KIND_COMPACT && m.data.size() > 1 && !(static_cast<uint8_t>(m.data[1]) & COMPACT_KEY));
+                    });
                     ++status_.traffic.queue_drops;
+                    if (old != incoming_.end()) incoming_.erase(old);
+                    else if (reordered) continue;
+                    else incoming_.pop_front();
                 }
-                incoming_.push_back({from, std::move(plain), steady_seconds()});
+                incoming_.push_back({from, std::move(plain), steady_seconds(), reordered});
             }
         }
     }

@@ -160,7 +160,7 @@ fixed_server.datagram_received(packet(relay.CREATE, struct.pack("<I", SID), VER)
 fixed_server.datagram_received(packet(relay.JOIN, struct.pack("<I", SID), VER), B)
 sent_sets = [data for addr, data in fixed_wire.take() if data[4] == relay.TUNE]
 check(len(sent_sets) == 2 and all(data.endswith(relay.sync_packet(SID)) for data in sent_sets)
-      and struct.unpack_from("<IIB", relay.sync_packet(SID)) == (SID, 1043, 12), "every newcomer gets sync set 1043")
+      and struct.unpack_from("<IIB", relay.sync_packet(SID)) == (SID, 1044, 12), "every newcomer gets sync set 1044")
 
 # Скин: сервер запоминает модель и вещи по постоянному ключу игрока и отдаёт их при входе.
 skin_dir = tempfile.mkdtemp()

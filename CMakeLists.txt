@@ -12,7 +12,7 @@ add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 add_library(opus STATIC IMPORTED)
 set_target_properties(opus PROPERTIES IMPORTED_LOCATION "${CMAKE_CURRENT_SOURCE_DIR}/lib/opus.lib")
 
-file(GLOB TV_SOURCES CONFIGURE_DEPENDS src/*.cpp)
+file(GLOB TV_SOURCES CONFIGURE_DEPENDS src/*.cpp src/car_sync/*.cpp)
 
 # Мод — одна DLL «LeoniX Multiplayer.dll»: плагин, который загружает и на ходу заменяет лаунчер LeoniX.
 list(FILTER TV_SOURCES EXCLUDE REGEX "shim\\.cpp$")
@@ -32,7 +32,7 @@ if(THEVILD_TESTS)
     target_compile_options(runtime-tests PRIVATE /W4 /WX /utf-8 /EHsc /O2)
     target_link_libraries(runtime-tests PRIVATE opus user32 gdi32 winmm)
     # Стенд синхронизации: кодек, расписание отправки и буфер копий мода через смоделированную сеть и разный FPS.
-    add_executable(sync-tests tests/sync_bench.cpp src/coop_net.cpp)
+    add_executable(sync-tests tests/sync_bench.cpp src/coop_net.cpp src/car_sync/car_interp.cpp src/car_sync/car_drive.cpp)
     target_include_directories(sync-tests PRIVATE src)
     target_compile_options(sync-tests PRIVATE /W4 /WX /utf-8 /EHsc /O2)
     add_executable(wheel-tests tests/wheel_sync.cpp)

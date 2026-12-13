@@ -4,8 +4,9 @@
 #include "suite.h"
 #include <vector>
 #include "coop_net.h"
-#include "wheel_sync.h"
+#include "car_sync/wheel_sync.h"
 #include "parts.h"
+#include "car_sync/car_game.h"
 
 #include <deque>
 #include <map>
@@ -169,7 +170,8 @@ size_t crowd_last_count = 0;
 Vehicle event_car{};       // в какой машине мы сидели по последнему событию посадки
 uint32_t event_car_id = 0;  // кто ведёт машину с каким номером, по всем игрокам сессии
 double car_seen_at = 0;
-float car_velocity[3]{};
+float car_velocity[3]{}, car_raw_velocity[3]{};
+bool car_velocity_valid = false;
 float motion_dt = 0;  // последний шаг часов движения
 
 // Часы движения (coop::motion_step), обновляются раз в кадр при первом обращении.
@@ -195,28 +197,17 @@ struct Snapshot {
     coop::PlayerState state;
     double time = 0;
 };
-struct Ghost {
+struct Ghost : CarCopy {  // машина-копия и всё, что нужно для её ведения, — в CarCopy (car_sync/car_game.h)
     Snapshot previous, last;
     bool has_previous = false, has = false;
     std::string nick;
     Ped ped{};
     uint64_t ped_model = 0;
-    Vehicle car{};
     uint64_t car_model = 0;
     double retry_at = 0, task_at = 0, far_since = 0;
     Vector3 walk_goal{};
-    float commanded = 0;  // какую скорость машине-копии задали в прошлом кадре, м/с
-    coop::CarDrive drive;
-    float last_yaw = 0;
-    coop::WheelMotion wheel_motion;
-    bool yaw_set = false, beyond = false;
-    double moved_at = 0;  // когда копию машины вели в прошлый раз
-    coop::CarStall stall;
-    bool wheels_turning = false;
-    float frame_avg = 0.07f;  // сглаженная длина кадра, с
     float walk_pace = 0, speed_hold = 0;
     double walk_since = 0, legs_off_until = 0;  // когда пошла задача ходьбы; до какого времени ходьба задачей не работает
-    float error = 0;  // расстояние от призрака до точки, где друг должен быть, м
     Life ped_life = Life::Empty, car_life = Life::Empty;
     bool car_adopted = false;  // копия сделана из нашей бывшей машины: при уходе друга её не удаляем
     bool walking = false;
@@ -234,8 +225,8 @@ struct Ghost {
     Vector3 blip_point{};
     int tint = 0;  // строка PLAYER_TINTS: цвет точки над головой и метки на карте
     double blip_at = 0;
+    double playback_at = 0;
     coop::Interpolator buffer;  // снимки друга: копия идёт между ними с небольшой задержкой
-    coop::Pose pose;            // где копия должна быть в этом кадре
     uint32_t car_id = 0;        // общий номер машины, копию которой мы держим, и эпоха владения друга
     uint16_t car_epoch = 0;
     bool car_refused = false;   // друг заявил машину, которую ведёт кто-то с более сильной заявкой: ждём, пока он уступит
@@ -289,12 +280,14 @@ void queue_report(const std::string& lines)
     const auto cut = report_buffer.find('\n', report_buffer.size() - 32768);
     report_buffer.erase(0, cut == std::string::npos ? report_buffer.size() : cut + 1);
 }
+}  // namespace
 void mp_log(const std::string& line)
 {
     logLine(line.c_str());
     if (!send_reports) return;
     queue_report(line + "\n");
 }
+namespace {
 
 void save_settings()
 {
@@ -653,9 +646,7 @@ void spawn_tick()
 
 
 float heading_of(float dx, float dy) { return std::atan2(-dx, dy) * 57.29578f; }
-float wrap_degrees(float angle) { return std::fmod(std::fmod(angle + 180.f, 360.f) + 360.f, 360.f) - 180.f; }
 uint64_t model_of(Entity entity) { return vh::invoke<uint64_t>(0x6DEF2C9A2589560Cull, entity); }
-Vector3 to_vec(const float* v) { return vec(v[0], v[1], v[2]); }
 
 void erase(Entity& entity)
 {
@@ -674,17 +665,6 @@ void remove_ped(Ghost& ghost)
     ghost.applied = {};
     ghost.ped_life = Life::Empty;
     ghost.hit_ready = false;  // новой копии заново дать запас здоровья (иначе после возрождения друга в неё не попасть)
-}
-void reset_car_motion(Ghost& ghost)
-{
-    ghost.drive = {};
-    ghost.yaw_set = false;
-    ghost.moved_at = 0;
-    ghost.stall = {};
-    ghost.wheel_motion = {};
-    ghost.wheels_turning = false;
-    ghost.commanded = 0;
-    ghost.beyond = false;
 }
 void remove_car(Ghost& ghost)
 {
@@ -939,6 +919,45 @@ void leave()
 }
 
 std::string toggle_value(bool state);
+// Sample once per game frame, not once per UDP tick. Network timestamps use steady_clock.
+void sample_local_car()
+{
+    if (!ctx.ready || !exists(ctx.vehicle)) {
+        car_seen = {}; car_velocity_valid = false; return;
+    }
+    const auto car = position(ctx.vehicle);
+    const double now = coop::steady_seconds();
+    const double elapsed = now - car_seen_at;
+    if (car_seen == ctx.vehicle && elapsed > 0 && elapsed < .001) return;
+    if (car_seen != ctx.vehicle || elapsed <= 0 || elapsed > .35) {
+        for (int i = 0; i < 3; ++i) car_velocity[i] = car_raw_velocity[i] = 0;
+        car_velocity_valid = false;
+    } else {
+        const float dt = static_cast<float>(elapsed);
+        const float delta[3] = {car.x-car_last.x, car.y-car_last.y, car.z-car_last.z};
+        const float travel = std::sqrt(delta[0]*delta[0]+delta[1]*delta[1]+delta[2]*delta[2]);
+        if (!std::isfinite(travel) || travel > 2.f + 250.f * dt) {
+            for (int i = 0; i < 3; ++i) car_velocity[i] = car_raw_velocity[i] = 0;
+            car_velocity_valid = false;
+        } else {
+            const float alpha = -std::expm1(-dt / .025f);
+            for (int i = 0; i < 3; ++i) {
+                const float raw = delta[i] / dt;
+                const float end = raw + (car_velocity_valid ? std::clamp(.5f * (raw - car_raw_velocity[i]), -30.f*dt, 30.f*dt) : 0.f);
+                car_velocity[i] = car_velocity_valid ? car_velocity[i] + alpha*(end-car_velocity[i]) : raw;
+                car_raw_velocity[i] = raw;
+            }
+            car_velocity_valid = true;
+        }
+    }
+    car_seen = ctx.vehicle; car_last = car; car_seen_at = now;
+}
+
+uint32_t network_stamp()
+{
+    return static_cast<uint32_t>(static_cast<uint64_t>(coop::steady_seconds() * 1000.0));
+}
+
 void track_driving();
 coop::PlayerState local_state()
 {
@@ -958,26 +977,17 @@ coop::PlayerState local_state()
         const auto rotation = game_rotation(ctx.vehicle);
         state.car_pos[0] = car.x, state.car_pos[1] = car.y, state.car_pos[2] = car.z;
         state.car_rot[0] = rotation.x, state.car_rot[1] = rotation.y, state.car_rot[2] = rotation.z;
-        // Скорость машины по смещению между отправками: у сборки нет GET_ENTITY_VELOCITY.
-        const double elapsed = motion_clock() - car_seen_at;
-        if (car_seen == ctx.vehicle && elapsed > 0.02 && elapsed < 0.5) {
-            const float measured[3] = {car.x - car_last.x, car.y - car_last.y, car.z - car_last.z};
-            // Без усреднения с прошлым: часы точные, а запаздывающая скорость выгибает путь копии у друга.
-            for (int i = 0; i < 3; ++i) car_velocity[i] = measured[i] / static_cast<float>(elapsed);
-        } else {
-            car_velocity[0] = car_velocity[1] = car_velocity[2] = 0;
-        }
-        car_seen = ctx.vehicle;
-        car_last = car;
-        car_seen_at = motion_clock();
         for (int i = 0; i < 3; ++i) state.car_vel[i] = std::clamp(car_velocity[i], -250.f, 250.f);
+        for (int i = 0; i < 3; ++i) state.pos[i] = state.car_pos[i];
+        state.heading = state.car_rot[2];
+        state.speed = std::min(300.f, std::hypot(std::hypot(state.car_vel[0], state.car_vel[1]), state.car_vel[2]));
         if (VEHICLE::GET_PED_IN_VEHICLE_SEAT(ctx.vehicle, -1) == ctx.ped) {
             state.flags |= coop::FLAG_DRIVER;
             state.seat = -1;
             state.car_id = my_car_id;
             state.car_epoch = my_car_epoch;
         } else state.seat = 0;
-    } else car_seen = {};
+    }
     return state;
 }
 
@@ -1072,7 +1082,18 @@ void receive(const coop::Message& message)
         }
         ++diag.frames_in;
         // Старая версия мода не шлёт время отправки: берём время прихода, буфер всё равно сгладит.
-        const uint32_t sent = state.timed ? state.sent_ms : static_cast<uint32_t>(motion_clock() * 1000);
+        const double arrival = message.arrived > 0 ? message.arrived : coop::steady_seconds();
+        const uint32_t sent = state.timed ? state.sent_ms : static_cast<uint32_t>(static_cast<uint64_t>(arrival * 1000.0));
+        const int32_t time_delta = ghost.has && state.timed && ghost.last.state.timed ? static_cast<int32_t>(sent - ghost.last.state.sent_ms) : 1;
+        if (message.reordered || (time_delta <= 0 && time_delta >= -10000)) {
+            // Never allow a late snapshot to roll back ownership, entity model or the latest snapshot.
+            const auto& latest = ghost.last.state;
+            if (message.data[0] == coop::KIND_STATE && ghost.has && state.timed && latest.timed && (state.flags & coop::FLAG_VEHICLE) && (latest.flags & coop::FLAG_VEHICLE) &&
+                state.car_id == latest.car_id && state.car_epoch == latest.car_epoch && state.car_model == latest.car_model &&
+                static_cast<int32_t>(sent - latest.sent_ms) < 0 && static_cast<int32_t>(sent - latest.sent_ms) > -500)
+                ghost.buffer.push(state, sent, arrival);
+            return;
+        }
         // Телепорт (меню, возрождение далеко): не ведём копию плавно через полкарты, а начинаем буфер заново.
         if (ghost.has) {
             const bool was_car = ghost.last.state.flags & coop::FLAG_VEHICLE, is_car = state.flags & coop::FLAG_VEHICLE;
@@ -1080,14 +1101,17 @@ void receive(const coop::Message& message)
             const float* to = is_car ? state.car_pos : state.pos;
             const double seconds = state.timed && ghost.last.state.timed
                 ? static_cast<int32_t>(state.sent_ms - ghost.last.state.sent_ms) / 1000.0 : ctx.now - ghost.last.time;
-            if (coop::is_teleport(from, to, seconds)) {
+            const bool switched = was_car != is_car || (was_car && is_car &&
+                (state.car_model != ghost.last.state.car_model || state.car_id != ghost.last.state.car_id ||
+                 state.car_epoch != ghost.last.state.car_epoch));
+            if (switched || time_delta < -10000 || coop::is_teleport(from, to, seconds)) {
                 ghost.buffer.reset();
-                ++diag.teleports;
+                reset_car_motion(ghost);
+                if (!switched) ++diag.teleports;
             }
         }
         // Время прихода — точное, из сетевого потока, а не начало нашего кадра: при низком FPS иначе разброс до длины кадра.
-        const double waited = message.arrived > 0 ? std::clamp(coop::steady_seconds() - message.arrived, 0.0, 0.25) : 0.0;
-        if (!ghost.buffer.push(state, sent, motion_clock() - waited)) { ++diag.drops; return; }  // дубль или опоздавший кадр
+        if (!ghost.buffer.push(state, sent, arrival)) { ++diag.drops; return; }  // дубль или опоздавший кадр
         ghost.car_refused = state.car_id && !claims.accept(state.car_id, state.car_epoch, message.member);
         if (ghost.car_refused && !ghost.last.state.car_id) ++diag.refused_claims;
         ghost.previous = ghost.last;
@@ -1243,168 +1267,9 @@ bool riding = false;  // сидим у бота пассажиром (см. bot_
 // Меняются на ходу в preferences.ini (читаются раз в 2 с, см. live_settings).
 // По замерам в игре: обе команды скорости (режим 3) и вращение корпуса силами игры (zero_angular=2) — рывков больше
 // 30 см 2–4% кадров против 17–21% у адаптивного режима 0.
-int car_wheel_mode = 3, car_forward_flag = 0, car_zero_angular = 2, car_yaw_lead = 0;
-int car_bot_collision = 1, car_bot_exact = 0, car_bot_freeze = 0, car_wheel_radius_cm = 34;
+int car_bot_collision = 1, car_bot_exact = 0, car_bot_freeze = 0;
 int net_delay = 0, net_jitter = 0, net_loss = 0;  // плохой интернет тестового бота: мс, ±мс, % потерянных пакетов
 double player_test_until = 0;  // проверка coop_player_test
-
-// Замеры копий машин, раз в 5 с одной строкой в лог.
-struct CarStats {
-    uint64_t frames = 0, moving = 0, wheels = 0, snaps = 0, contact = 0, rest = 0, over = 0;
-    double error_sum = 0, behind_sum = 0, speed_asked = 0, speed_real = 0, next = 0;
-    float error_max = 0;
-} car_stats;
-void car_note(Vehicle car, const coop::DriveCommand& command, float asked, float behind)
-{
-    auto& s = car_stats;
-    ++s.frames;
-    if (command.snap) ++s.snaps;
-    if (command.contact) ++s.contact;
-    if (command.rest) ++s.rest;
-    if (asked > 1.f && !command.place) {
-        ++s.moving;
-        s.error_sum += command.error;
-        s.behind_sum += behind;
-        s.error_max = std::max(s.error_max, command.error);
-        if (command.error > 1.f) ++s.over;
-        s.speed_asked += asked;
-        s.speed_real += ENTITY::GET_ENTITY_SPEED(car);
-        if (VEHICLE::IS_VEHICLE_ON_ALL_WHEELS(car)) ++s.wheels;
-    }
-    if (ctx.now < s.next) return;
-    s.next = ctx.now + 5;
-    const double n = static_cast<double>(std::max<uint64_t>(s.moving, 1));
-    mp_log(format("[LeoniX] mp car: frames %llu moving %llu | error avg %.2f max %.2f m, over 1 m %llu, behind %.2f m | speed %.1f of asked %.1f m/s | "
-                  "ground contact %.0f%% | snaps %llu contact %llu rest %llu",
-                  static_cast<unsigned long long>(s.frames), static_cast<unsigned long long>(s.moving), s.error_sum / n, s.error_max,
-                  static_cast<unsigned long long>(s.over), s.behind_sum / n, s.speed_real / n, s.speed_asked / n, 100.0 * static_cast<double>(s.wheels) / n,
-                  static_cast<unsigned long long>(s.snaps), static_cast<unsigned long long>(s.contact),
-                  static_cast<unsigned long long>(s.rest)));
-    const double next = s.next;
-    s = {};
-    s.next = next;
-}
-
-// Apply a single velocity command in normal operation. Mode 3 is the old A/B baseline.
-// No direct wheel native is known in the bundled SDK; the engine owns the actual animation.
-coop::WheelDrivePlan apply_car_motion(Vehicle car, const float velocity[3], float yaw_degrees,
-                                      bool grounded, bool force_forward = false)
-{
-    Vector3 forward = ENTITY::GET_ENTITY_FORWARD_VECTOR(car);
-    const float yaw = yaw_degrees / 57.29578f;
-    if (!std::isfinite(forward.x + forward.y + forward.z) ||
-        std::sqrt(forward.x*forward.x + forward.y*forward.y + forward.z*forward.z) < .01f)
-        forward = vec(-std::sin(yaw), std::cos(yaw), 0.f);
-    const float direction[3] = {forward.x, forward.y, forward.z};
-    auto mode = static_cast<coop::WheelDriveMode>(car_wheel_mode);
-    if (force_forward && mode == coop::WheelDriveMode::Adaptive) mode = coop::WheelDriveMode::Forward;
-    const auto plan = coop::wheel_drive_plan(velocity, direction, mode, grounded);
-    VEHICLE::SET_VEHICLE_HANDBRAKE(car, FALSE);
-    if (plan.forward) VEHICLE::SET_VEHICLE_FORWARD_SPEED(car, plan.speed, car_forward_flag ? TRUE : FALSE);
-    if (plan.vector) ENTITY::SET_ENTITY_VELOCITY(car, to_vec(velocity));
-    return plan;
-}
-void wheel_note(const coop::WheelDrivePlan& plan, const coop::WheelMotion& motion, bool is_bot)
-{
-    struct Stats { double next = 0, omega = 0; unsigned frames = 0, forward = 0, vector = 0; };
-    static Stats samples[2];
-    auto& stats = samples[is_bot ? 1 : 0];
-    ++stats.frames;
-    stats.forward += plan.forward ? 1u : 0u;
-    stats.vector += plan.vector ? 1u : 0u;
-    stats.omega += std::fabs(motion.omega);
-    if (ctx.now < stats.next) return;
-    mp_log(format("[LeoniX] mp wheels %s: mode %d flag %d | forward %u vector %u frames %u | estimated rolling rad/s %.2f (not measured wheel spin)",
-                  is_bot ? "bot" : "copy", car_wheel_mode, car_forward_flag, stats.forward, stats.vector, stats.frames,
-                  stats.omega / static_cast<double>(stats.frames)));
-    stats = {};
-    stats.next = ctx.now + 5;
-}
-void orient_car(Vehicle car, Vector3 target, bool place, bool grounded)
-{
-    const Vector3 actual = game_rotation(car);
-    const float yaw = std::fabs(coop::wheel_angle_delta(target.z - actual.z));
-    const float pitch = std::fabs(coop::wheel_angle_delta(target.x - actual.x));
-    const float roll = std::fabs(coop::wheel_angle_delta(target.y - actual.y));
-    if (place || !grounded || pitch > 12.f || roll > 12.f) {
-        if (place || yaw > .35f || pitch > .35f || roll > .35f) set_game_rotation(car, target);
-    } else if (yaw > .35f) {
-        // On the ground, allow the engine to handle suspension, pitch and roll.
-        set_game_heading(car, target.z);
-    }
-    if (car_zero_angular == 1) ENTITY::SET_ENTITY_ANGULAR_VELOCITY(car, vec(0, 0, 0));
-}
-void stop_car_motion(Vehicle car)
-{
-    // One stop command, not a repeated freeze. Let physics remain active.
-    const float zero[3]{};
-    apply_car_motion(car, zero, game_heading(car), VEHICLE::IS_VEHICLE_ON_ALL_WHEELS(car) != FALSE);
-    VEHICLE::SET_VEHICLE_STEER_BIAS(car, 0.f);
-}
-
-void move_car(Ghost& ghost)
-{
-    // Копия не заморожена: ведём через car_drive, а способ задания скорости выбирает wheel_drive_plan.
-    // Реальное вращение колёс остаётся за движком; наличие контакта не доказывает, что они крутятся.
-    const auto& pose = ghost.pose;
-    const Vector3 current = position(ghost.car);
-    const float here[3] = {current.x, current.y, current.z};
-    // Свой шаг времени, без обрезки до 0,1 с, как у ctx.dt.
-    const float dt = std::clamp(static_cast<float>(ghost.moved_at > 0 ? motion_clock() - ghost.moved_at : ctx.dt), 0.001f, coop::DRIVE_STEP_MAX);
-    ghost.moved_at = motion_clock();
-    // Физику игра считает только рядом с игроком (опыт: на 90 м машина едет, на 180 м стоит как вкопанная).
-    // Дальше ставим копию координатами каждый кадр.
-    ghost.beyond = coop::car_beyond_physics(ghost.beyond, distance(to_vec(pose.car_pos), position(ctx.ped)));
-    const bool stalled = !ghost.beyond && coop::car_stalled(ghost.stall, here, ghost.commanded,
-                                                            VEHICLE::IS_VEHICLE_ON_ALL_WHEELS(ghost.car) != FALSE, ctx.now, dt);
-    if (ghost.beyond || stalled) {
-        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(ghost.car, to_vec(pose.car_pos), FALSE, FALSE, FALSE, 0.f);
-        orient_car(ghost.car, to_vec(pose.car_rot), true, false);
-        const auto plan = apply_car_motion(ghost.car, pose.car_vel, pose.car_rot[2], false, true);
-        ghost.wheel_motion.step(plan.speed, 0.f, dt, static_cast<float>(car_wheel_radius_cm) * .01f);
-        wheel_note(plan, ghost.wheel_motion, false);
-        ghost.wheels_turning = true;
-        ghost.drive = {};
-        ghost.yaw_set = false;
-        ghost.error = 0;
-        return;
-    }
-    const auto command = coop::car_drive(ghost.drive, pose.car_pos, pose.car_vel, here, ctx.now, dt);
-    ghost.error = command.error;
-    if (command.snap) ++diag.snaps;
-    const float yaw_rate = ghost.yaw_set ? wrap_degrees(pose.car_rot[2] - ghost.last_yaw) / 57.29578f / dt : 0.f;
-    ghost.last_yaw = pose.car_rot[2];
-    ghost.yaw_set = true;
-    if (command.place) {
-        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(ghost.car, to_vec(pose.car_pos), FALSE, FALSE, FALSE, 0.f);
-        VEHICLE::SET_VEHICLE_ENGINE_ON(ghost.car, TRUE, TRUE, FALSE);
-    }
-    const float asked = std::sqrt(command.velocity[0] * command.velocity[0] + command.velocity[1] * command.velocity[1] +
-                                  command.velocity[2] * command.velocity[2]);
-    ghost.commanded = asked;
-    // Отставание вдоль хода: плюс — копия позади цели, минус — впереди.
-    const float pace = std::hypot(pose.car_vel[0], pose.car_vel[1]);
-    const float behind = pace > 1.f ? ((pose.car_pos[0] - here[0]) * pose.car_vel[0] + (pose.car_pos[1] - here[1]) * pose.car_vel[1]) / pace : 0.f;
-    car_note(ghost.car, command, asked, behind);
-    if (command.rest && !command.place) {  // стоит на месте — не дёргаем, только останавливаем колёса
-        if (ghost.wheels_turning) stop_car_motion(ghost.car);
-        ghost.wheel_motion.stop();
-        ghost.wheels_turning = false;
-        return;
-    }
-    const bool grounded = VEHICLE::IS_VEHICLE_ON_ALL_WHEELS(ghost.car) != FALSE;
-    // Поворот показывается на кадр позже места: можно довернуть вперёд на то, что машина повернёт за этот кадр.
-    ghost.frame_avg += (dt - ghost.frame_avg) * 0.15f;
-    Vector3 facing = to_vec(pose.car_rot);
-    facing.z += yaw_rate * 57.29578f * ghost.frame_avg * static_cast<float>(car_yaw_lead) * .01f;
-    orient_car(ghost.car, facing, command.place, grounded);
-    if (car_zero_angular == 2) ENTITY::SET_ENTITY_ANGULAR_VELOCITY(ghost.car, vec(0, 0, yaw_rate));
-    const auto plan = apply_car_motion(ghost.car, command.velocity, pose.car_rot[2], grounded);
-    ghost.wheel_motion.step(plan.speed, yaw_rate, dt, static_cast<float>(car_wheel_radius_cm) * .01f);
-    wheel_note(plan, ghost.wheel_motion, false);
-    ghost.wheels_turning = !command.rest;
-    VEHICLE::SET_VEHICLE_STEER_BIAS(ghost.car, ghost.wheel_motion.steer);
-}
 
 void move_ped(Ghost& ghost)
 {
@@ -1929,7 +1794,7 @@ void apply_owner(const coop::OwnerNote& note, int me)
 void sync_registry(const coop::Status& status)
 {
     if (ctx.now >= where_at) {  // где мы — для области интереса на сервере
-        where_at = ctx.now + 0.5;
+        where_at = ctx.now + 0.25;
         const auto here = position(exists(ctx.vehicle) ? ctx.vehicle : ctx.ped);
         const float at[3] = {here.x, here.y, here.z};
         link.where(at);
@@ -2219,8 +2084,10 @@ void update(int member, Ghost& ghost)
         park_ghost_car(ghost);  // машина друга остаётся в реестре, даже если от него давно ничего нет
         return remove_entities(ghost);
     }
-    const double playback = motion_clock();
-    ghost.buffer.sample(playback, motion_dt, &ghost.pose);
+    const double playback = coop::steady_seconds();
+    const double render_dt = ghost.playback_at > 0 ? std::clamp(playback - ghost.playback_at, 0.0, .4) : ctx.dt;
+    ghost.playback_at = playback;
+    if (!ghost.buffer.sample(playback, render_dt, &ghost.pose)) return;
     measure(ghost);
     check_vanished(member, ghost);
     const bool dead = sync_body && ghost.has_body && (ghost.body.flags & coop::BODY_DEAD);
@@ -2303,7 +2170,7 @@ void update(int member, Ghost& ghost)
                 PED::SET_PED_INTO_VEHICLE(ghost.ped, ghost.car, state.seat);
                 ++diag.driver_reseats;
             }
-            move_car(ghost);
+            if (move_car(ghost, motion_clock)) ++diag.snaps;
         }
     } else {
         if (PED::GET_VEHICLE_PED_IS_USING(ghost.ped, FALSE).valid()) {
@@ -2687,7 +2554,7 @@ void live_settings()
         {"coop_car_wheel_mode", &car_wheel_mode, 3, 3},
         {"coop_car_yaw_lead", &car_yaw_lead, 0, 150},
         {"coop_car_forward_flag", &car_forward_flag, 0, 1},
-        {"coop_car_zero_angular", &car_zero_angular, 2, 2},
+        {"coop_car_zero_angular", &car_zero_angular, 2, 3},
         {"coop_car_bot_collision", &car_bot_collision, 1, 1},
         {"coop_car_bot_exact", &car_bot_exact, 0, 1},
         {"coop_car_freeze", &car_bot_freeze, 0, 1},
@@ -3056,10 +2923,27 @@ void route_stop(const char* why)
     recording.points.clear();
 }
 
+// F10 — бот повторяет записанную по F9 поездку, ещё раз — убрать бота и вернуться в прежнюю сессию.
+void route_replay_toggle()
+{
+    if (bot.wanted) {
+        bot_stop();
+        return notice("Test bot stopped");
+    }
+    if (recording.on) return notice("Press F9 to finish recording first");
+    uint64_t model = 0;
+    std::vector<coop::RoutePoint> points;
+    if (!coop::route_parse(read_text(ROUTE_FILE), &model, &points) || points.empty()) return notice("No recorded route: drive and record one with F9");
+    remember("coop_bot_route", 1);  // бот едет по записи, а не своим овалом
+    bot_program = 2;
+    bot_start();
+}
+
 // Каждый кадр: клавиша, очередная точка и красный значок записи вверху экрана.
 void route_tick()
 {
     const bool driving = exists(ctx.vehicle) && VEHICLE::GET_PED_IN_VEHICLE_SEAT(ctx.vehicle, -1) == ctx.ped;
+    if (key_pressed(VK_F10) && !menu_open()) route_replay_toggle();
     if (key_pressed(VK_F9) && !menu_open()) {
         if (recording.on) return route_stop("F9");
         if (!driving) return notice("Get behind the wheel, then press F9 to record");
@@ -3394,6 +3278,9 @@ coop::PlayerState bot_state()
         state.car_pos[0] = car.x, state.car_pos[1] = car.y, state.car_pos[2] = car.z;
         state.car_rot[0] = rotation.x, state.car_rot[1] = rotation.y, state.car_rot[2] = rotation.z;
         for (int i = 0; i < 3; ++i) state.car_vel[i] = std::clamp(bot.route_sampled ? bot.route_actual_vel[i] : bot.car_vel[i], -250.f, 250.f);
+        for (int i = 0; i < 3; ++i) state.pos[i] = state.car_pos[i];
+        state.heading = state.car_rot[2];
+        state.speed = std::min(300.f,std::hypot(std::hypot(state.car_vel[0],state.car_vel[1]),state.car_vel[2]));
         state.seat = -1;
     }
     return state;
@@ -3428,10 +3315,10 @@ void bot_send(const coop::Status& own)
         const bool changed = bot.sent_at < 0 || bot.aiming || coop::state_changed(state, bot.last_sent);
         const double interval = coop::send_interval(0, changed);
         if (bot.sent_at < 0 || coop::send_due(ctx.now, bot.sent_at, interval, ctx.dt)) {
-            state.sent_ms = static_cast<uint32_t>(motion_clock() * 1000);
+            state.sent_ms = network_stamp();
             const bool key = bot.sent_at < 0 || ctx.now >= bot.key_at || coop::needs_key(state, bot.last_sent);
             if (key) bot.key_at = ctx.now + 1;
-            bot_net_send(coop::encode_compact(state, key));
+            bot_net_send(coop::encode_motion(state, key));
             bot.sent_at = coop::send_mark(ctx.now, bot.sent_at, interval);
             bot.last_sent = state;
             coop::BodyState body;
@@ -3921,6 +3808,7 @@ void tick()
     }
     create_retries = 0;
     starter_weapon_tick();
+    sample_local_car();
     if (sync_body) coop_body_sample();
     const double fastest = 1.0 / coop::tuned(coop::TUNE_NEAR_RATE);
     if (coop::send_due(ctx.now, send_at, fastest, ctx.dt)) {
@@ -3944,11 +3832,11 @@ void tick()
                                               body.shots != last_body.shots || body.health != last_body.health);
         const bool changed = sent_at < 0 || body_changed || (body.flags & coop::BODY_AIM) || coop::state_changed(mine, last_sent);
         if (sent_at < 0 || coop::send_due(ctx.now, sent_at, coop::send_interval(nearest_player, changed), ctx.dt)) {
-            mine.sent_ms = static_cast<uint32_t>(motion_clock() * 1000);  // по этим часам друг расставит наши кадры во времени
+            mine.sent_ms = network_stamp();  // по этим часам друг расставит наши кадры во времени
             // Ключевой кадр (модели и ник) — раз в секунду и сразу при их смене: новичок прочтёт нас не позже чем через 1 с.
             const bool key = sent_at < 0 || ctx.now >= key_at || coop::needs_key(mine, last_sent);
             if (key) key_at = ctx.now + 1;
-            link.send(coop::encode_compact(mine, key), true);
+            link.send(coop::encode_motion(mine, key), true);
             sent_at = coop::send_mark(ctx.now, sent_at, coop::send_interval(nearest_player, changed));
             last_sent = mine;
             ++diag.frames_out;

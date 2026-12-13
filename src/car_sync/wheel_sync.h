@@ -30,22 +30,27 @@ inline WheelDrivePlan wheel_drive_plan(const float v[3], const float f[3], Wheel
     return p;
 }
 inline float wheel_angle_delta(float degrees) { return std::remainder(degrees, 360.f); }
-inline float wheel_steer(float signed_speed, float yaw_rate)
+inline float wheel_steer(float signed_speed, float yaw_rate, float wheelbase = 2.7f)
 {
-    if (std::fabs(signed_speed) < .6f) return 0.f;
-    return std::clamp(std::atan(2.7f*yaw_rate/signed_speed)/.6f, -1.f, 1.f);
+    if (!std::isfinite(signed_speed) || !std::isfinite(yaw_rate) || !std::isfinite(wheelbase) || std::fabs(signed_speed) < .25f) return 0.f;
+    const float weight = std::clamp((std::fabs(signed_speed)-.25f)/1.25f,0.f,1.f);
+    return weight*std::clamp(std::atan(std::clamp(wheelbase,1.5f,6.f)*yaw_rate/signed_speed)/.6f, -1.f, 1.f);
 }
 struct WheelMotion {
     // Estimated rolling state only: this is NOT measured wheel spin or an engine animation setter.
     float omega = 0, phase = 0, steer = 0;
-    void step(float speed, float yaw_rate, float dt, float radius)
+    bool initialized = false;
+    void step(float speed, float yaw_rate, float dt, float radius, float wheelbase = 2.7f)
     {
         if (!std::isfinite(speed) || !std::isfinite(yaw_rate) || !std::isfinite(dt) || !std::isfinite(radius)) return;
         dt = std::clamp(dt, 0.f, .4f);
-        omega = speed/std::clamp(radius, .15f, 1.0f);
-        phase = std::remainder(phase + omega*dt, 6.28318530718f);
-        steer += (wheel_steer(speed, yaw_rate)-steer)*(-std::expm1(-10.f*dt));
+        const float target_omega = speed/std::clamp(radius, .15f, 1.0f);
+        if (!initialized) omega = target_omega, initialized = true;
+        const float old = omega;
+        omega += (target_omega-omega)*(-std::expm1(-dt/.035f));
+        phase = std::remainder(phase + .5f*(old+omega)*dt, 6.28318530718f);
+        steer += (wheel_steer(speed, yaw_rate, wheelbase)-steer)*(-std::expm1(-dt/.075f));
     }
-    void stop() { omega = 0; steer = 0; }
+    void stop() { omega = 0; steer = 0; initialized = false; }
 };
 }

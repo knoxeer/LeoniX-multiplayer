@@ -88,6 +88,8 @@ bool decode_state(const std::string& data, PlayerState* state, const PlayerState
 // Пешком — 19 байт, за рулём — 34 вместо ~100. Модели и ник — только в ключевом кадре (key) или при их смене.
 // Пешеход в машине не передаётся отдельно: его место — место машины.
 std::string encode_compact(const PlayerState& state, bool key);
+// Full, self-contained float snapshots for vehicles; legacy compact format for walking.
+std::string encode_motion(const PlayerState& state, bool key);
 // Область интереса: как часто слать свой кадр. Рядом с кем-то (до 150 м) — 15 раз в секунду, до 500 м — 5,
 // дальше или никого нет — 2. Стоим на месте и ничего не меняется — тоже 2 (кадр-пульс, чтобы копия не пропала).
 double send_interval(float nearest, bool changed);
@@ -453,6 +455,11 @@ struct Pose {
     float car_pos[3]{}, car_rot[3]{}, car_vel[3]{};
     bool extrapolated = false;
     bool in_car = false;
+    uint32_t car_id = 0;
+    uint16_t car_epoch = 0;
+    uint64_t car_model = 0;
+    float car_yaw_rate = 0; // radians/second on the snapshot timeline
+    bool car_yaw_valid = false;
 };
 class Interpolator {
 public:
@@ -482,9 +489,15 @@ private:
     // Сглаживание после движения наугад: где копия была, и поправка, которая гаснет за ~0,1 с.
     static constexpr float BLEND_MAX = 3.f;
     bool shown_ = false, shown_extra_ = false, shown_car_ = false;
+    double last_playback_ = -1e30;
     double newest_ = -1;  // новейший кадр при прошлой выборке: поправку берём, только когда пришли новые кадры
     float shown_pos_[3]{}, shown_heading_ = 0, shown_rot_[3]{};
     float fix_pos_[3]{}, fix_heading_ = 0, fix_rot_[3]{};
+    float shown_car_pos_[3]{}, shown_car_vel_[3]{}, fix_car_pos_[3]{};
+    float shown_car_yaw_rate_ = 0;
+    uint32_t shown_car_id_ = 0;
+    uint16_t shown_car_epoch_ = 0;
+    uint64_t shown_car_model_ = 0;
 };
 // Ведение копии машины скоростью: машину двигает физика игры (колёса крутятся, подвеска работает), а мы каждый
 // кадр говорим ей скорость. Место ставим сами только при большом расхождении и когда машина встала.
@@ -494,6 +507,8 @@ private:
 struct CarDrive {
     bool started = false, resting = false;
     float last_pos[3]{}, last_target[3]{}, last_velocity[3]{}, command[3]{};
+    float correction[3]{}, correction_rate[3]{}, measured_velocity[3]{};
+    bool correction_valid = false;
     float carry[2]{};            // накопленная поправка вдоль и поперёк хода, м/с
     float lost[2]{};             // сколько скорости игра в среднем не отдаёт, м/с
     float pace = 1;              // 1 — цель идёт; к 0 — цель замерла, копия сбрасывает ход
@@ -514,7 +529,7 @@ constexpr double SNAP_PAUSE = 0.5, CONTACT_HOLD = 0.4;
 // обрезать, копия «пролетает» больше заказанного — это выглядит как удар.
 constexpr float DRIVE_STEP_MAX = 0.4f;
 // Сила поправки к месту (1/с) и доля скорости цели, взятая по её пути. Подобраны прогоном записи из игры
-// (sync-tests --replay). Настройка сервера car_gain подбиралась для прежнего способа движения и больше не читается.
+// (sync-tests --replay). Car Sync 2.0 uses tuned(TUNE_CAR_GAIN) instead of the old fixed gain.
 constexpr float DRIVE_GAIN = 3.f, DRIVE_PATH_SHARE = 0.4f;
 float car_snap_distance(float speed);
 // Копия дальше, чем игра считает физику? С гистерезисом, чтобы на границе не переключаться каждый кадр.
@@ -555,6 +570,7 @@ struct Message {
     // Когда пакет пришёл — по часам steady_clock сетевого потока, в секундах (0 — неизвестно). Игра забирает пакеты
     // раз в кадр, и при 18 FPS время прихода по кадру ошибается до 55 мс: буфер копии принимал это за неровность сети.
     double arrived = 0;
+    bool reordered = false;
 };
 // Сейчас по тем же часам, что Message::arrived.
 double steady_seconds();
