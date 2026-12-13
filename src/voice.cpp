@@ -33,6 +33,27 @@ struct Voice {
     std::vector<std::pair<std::string, ULONGLONG>> heard;  // кто говорил и когда: для окна
 };
 Voice* voice = nullptr;
+std::mutex input_lock;
+std::string input_name;  // выбранный в лаунчере микрофон; "" — по умолчанию
+std::atomic<int> input_gain{100};
+
+// Номер устройства по имени: номера меняются, когда микрофоны подключают и отключают, имена — нет.
+UINT input_device()
+{
+    std::string wanted;
+    {
+        std::lock_guard<std::mutex> guard(input_lock);
+        wanted = input_name;
+    }
+    for (UINT i = 0; !wanted.empty() && i < waveInGetNumDevs(); ++i) {
+        WAVEINCAPSW caps{};
+        if (waveInGetDevCapsW(i, &caps, sizeof caps) != MMSYSERR_NOERROR) continue;
+        char name[MAXPNAMELEN * 4]{};
+        WideCharToMultiByte(CP_UTF8, 0, caps.szPname, -1, name, sizeof name, nullptr, nullptr);
+        if (wanted == name) return i;
+    }
+    return WAVE_MAPPER;  // выбранный отключён — берём тот, что по умолчанию
+}
 
 void wave_format(WAVEFORMATEX& format)
 {
@@ -70,6 +91,7 @@ void run(Voice* state)
         out_headers[i].dwFlags |= WHDR_DONE;  // свободен: заполняется в цикле
     }
     HWAVEIN in = nullptr;
+    UINT in_device = WAVE_MAPPER;
     uint16_t seq = 0;
     std::map<uint16_t, Speaker> speakers;
     std::vector<int32_t> mix(FRAME);
@@ -96,7 +118,8 @@ void run(Voice* state)
         }
         // Микрофон: открыт, только пока держат клавишу.
         if (state->talking && !in && encoder && !state->mic_failed) {
-            if (waveInOpen(&in, WAVE_MAPPER, &format, reinterpret_cast<DWORD_PTR>(in_event), 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+            in_device = input_device();
+            if (waveInOpen(&in, in_device, &format, reinterpret_cast<DWORD_PTR>(in_event), 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
                 in = nullptr;
                 state->mic_failed = true;
             } else {
@@ -117,6 +140,10 @@ void run(Voice* state)
             for (auto& header : in_headers) {
                 if (!(header.dwFlags & WHDR_DONE)) continue;
                 if (header.dwBytesRecorded == FRAME * 2 && lobby) {
+                    if (const int gain = input_gain; gain != 100) {
+                        auto* samples = reinterpret_cast<int16_t*>(header.lpData);
+                        for (int i = 0; i < FRAME; ++i) samples[i] = static_cast<int16_t>(std::clamp(samples[i] * gain / 100, -32768, 32767));
+                    }
                     const int size = opus_encode(encoder, reinterpret_cast<const opus_int16*>(header.lpData), FRAME, packet, sizeof packet);
                     if (size > 0) lobby->send_voice(seq++, nick, std::string(reinterpret_cast<char*>(packet), static_cast<size_t>(size)));
                 }
@@ -198,6 +225,13 @@ void run(Voice* state)
 }
 int volume_percent = 100;
 }  // namespace
+
+void voice_input(const std::string& device, int gain)
+{
+    std::lock_guard<std::mutex> guard(input_lock);
+    input_name = device;
+    input_gain = gain;
+}
 
 void voice_volume(int percent)
 {

@@ -1,8 +1,28 @@
+<div align="center">
+
+<img src="docs/logo.png" alt="LeoniX logo" width="128">
+
 # LeoniX Multiplayer
 
-The multiplayer mod of LeoniX, a free fan project: a Windows x64 DLL, a relay server and bot players.
+**The open-source multiplayer mod of LeoniX, a free fan project.**
 
-The mod is loaded into the game by [LeoniX Launcher](https://github.com/knoxeer/LeoniX-launcher), which can also replace it with a new build while the game is running. Ready downloads: [leonix-multiplayer.com](https://leonix-multiplayer.com).
+A Windows x64 DLL, a relay server and bot players.
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-ff3e8c?style=for-the-badge)](LICENSE)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows%2064--bit-7c5cff?style=for-the-badge)
+![C++](https://img.shields.io/badge/C%2B%2B-mod-2fd3e0?style=for-the-badge)
+![Python](https://img.shields.io/badge/Python%203-server-ff9c3c?style=for-the-badge)
+![Players](https://img.shields.io/badge/players-up%20to%2050-34d399?style=for-the-badge)
+
+[**Website**](https://leonix-multiplayer.com) · [**Launcher**](https://github.com/knoxeer/LeoniX-launcher) · [**Telegram**](https://t.me/LeonixMP)
+
+</div>
+
+> [!CAUTION]
+> **Never use these files with a licensed game. Under no circumstances.**
+> Do not run this mod with a purchased or store copy of any game, with official game clients or accounts, or with official online services. The mod changes the running game: this can break the game's license and terms of service and can get your account permanently banned.
+>
+> No game files are included, and this project does not support piracy. Everything here is provided "as is"; you use it entirely at your own risk, and the authors are not responsible for bans, lost accounts or any damage.
 
 ## Contents
 
@@ -22,7 +42,9 @@ The mod is loaded into the game by [LeoniX Launcher](https://github.com/knoxeer/
 - Up to 50 players on a server
 - Other players appear in your game with their character model, nickname, pose, weapon, aim, health, wanted level and clothes
 - Character selection before spawning; the server remembers your model and outfit
-- Player list, kill feed with weapon, and an online counter
+- Kill feed with weapon and an online counter; both stay hidden while nothing happens
+- Player list that appears only while someone talks into a microphone
+- A small translucent card when you die, with the killer, weapon, distance and score
 
 ### Vehicles
 - Driver and passenger seats, ownership that moves with the driver, abandoned vehicles
@@ -37,7 +59,8 @@ The mod is loaded into the game by [LeoniX Launcher](https://github.com/knoxeer/
 - Events and damage between players are acknowledged, so they are not lost with a dropped packet
 
 ### Chat and voice
-- Global text chat with history, shared with the launcher
+- Global text chat with history, shared with the launcher; it fades out after 15 seconds of silence
+- Everyone needs their own nickname: empty, default and taken names are refused
 - Push-to-talk voice chat using the Opus codec, up to four speakers at once
 
 ### Interface
@@ -119,7 +142,8 @@ python3 server/leonix_coop_server.py --port 27015 --name "My server" --max-membe
 
 Open the UDP port in your firewall. On Linux, `server/protect-server.sh` limits how many game packets one address may send.
 
-If you keep `--report-dir` or `--chat-file`, you store data about your players, so tell them.
+> [!IMPORTANT]
+> The server log records each player's nickname, IP address and computer ID (a hash of the network card's MAC address) when the mod sends it. `--report-dir` and `--chat-file` store more data about your players. Tell them.
 
 ## Bots
 
@@ -178,8 +202,12 @@ Settings useful for testing vehicle sync:
 - The first seconds after getting into a car can be rough while the game loads physics around you
 - Recent vehicle changes were tested with a bot; changing drivers between two real players still needs testing
 
+## Authors
+
+**Knoxeer** and **TheVild**
+
 ## Disclaimer
 
-LeoniX is an unofficial, free fan project, provided "as is". It is not affiliated with or endorsed by the developers or publishers of any game. All trademarks belong to their owners.
+**Never use this with a licensed game** (see the warning at the top). LeoniX is an unofficial, free fan project, provided "as is". It is not affiliated with or endorsed by the developers or publishers of any game. All trademarks belong to their owners.
 
 License: MIT. The Opus library has its own BSD licence.

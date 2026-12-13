@@ -323,6 +323,7 @@ struct Kill {
     ULONGLONG at = 0;
 };
 std::deque<Kill> kills;
+constexpr ULONGLONG QUIET_MS = 15000, QUIET_FADE_MS = 600;
 
 size_t glyphs(const std::string& text)
 {
@@ -353,34 +354,34 @@ void killfeed_add(const std::string& killer, const std::string& victim, uint32_t
 void killfeed_draw()
 {
     const ULONGLONG now = GetTickCount64();
-    // Табличка не пропадает: в совместной игре она видна всегда, последние ROWS_MAX убийств остаются в ней.
-    if ((kills.empty() && !coop_online()) || entry_screen() || on_testground()) return;
+    // Никто никого не убивал дольше QUIET_MS — табличка гаснет; новое убийство возвращает её с последними строками.
+    if (kills.empty() || entry_screen() || on_testground()) return;
+    const ULONGLONG quiet = now - kills.back().at;
+    if (quiet >= QUIET_MS + QUIET_FADE_MS) return;
+    const float panel = quiet <= QUIET_MS ? 1.f : 1.f - static_cast<float>(quiet - QUIET_MS) / QUIET_FADE_MS;
     int width = 0, height = 0;
     getOverlaySize(&width, &height);
     if (width <= 0 || height <= 0) return;
     const float aspect = static_cast<float>(height) / static_cast<float>(width);
     const float LEFT = 1.f - WIDTH - EDGE;
-    const size_t lines = std::max<size_t>(kills.size(), 1);
+    const size_t lines = kills.size();
     const float TOP = players_top() - GAP - HEAD - static_cast<float>(lines) * (ROW + .002f);  // растёт вверх
 
-    const float panel = 1.f;
     drawRect(LEFT, TOP, WIDTH, HEAD, alpha(GLASS_HEAD, panel));
     const float stripe = WIDTH / static_cast<float>(std::size(SUNSET));
     for (size_t i = 0; i < std::size(SUNSET); ++i)
         drawRect(LEFT + stripe * static_cast<float>(i), TOP, stripe, .003f, alpha(SUNSET[i], panel));
     const auto step = static_cast<int>(now % 6000 * 180 / 6000);
-    drawTextGradient("KILL FEED", LEFT + PAD, TOP + (HEAD - TEXT) * .5f, TEXT, SUNSET, static_cast<int>(std::size(SUNSET)),
+    uint32_t title[std::size(SUNSET)];
+    for (size_t i = 0; i < std::size(SUNSET); ++i) title[i] = alpha(SUNSET[i], panel);
+    drawTextGradient("KILL FEED", LEFT + PAD, TOP + (HEAD - TEXT) * .5f, TEXT, title, static_cast<int>(std::size(SUNSET)),
                      static_cast<float>(step) / 180.f, 0);
 
     float y = TOP + HEAD;
-    if (kills.empty()) {
-        drawRect(LEFT, y, WIDTH, ROW, GLASS);
-        drawText(tr("No kills yet").c_str(), LEFT + PAD, y + (ROW - TEXT) * .45f, TEXT * .9f, WEAPON, 0);
-    }
     for (auto it = kills.rbegin(); it != kills.rend(); ++it) {  // новые сверху
         const auto& kill = *it;
         const ULONGLONG age = now - kill.at;
-        const float fade = 1.f;
+        const float fade = panel;
         const float slide = age < SLIDE_MS ? 1.f - static_cast<float>(age) / SLIDE_MS : 0.f;
         const float shift = 0.f;  // у правого края въезжать неоткуда: новая строка только проявляется
         const float k = fade * (1.f - slide * .6f);
@@ -419,7 +420,7 @@ void killfeed_draw()
 // смерти и тает после возрождения (но виден не меньше DEATH_MIN_MS).
 namespace {
 constexpr ULONGLONG DEATH_MIN_MS = 4000, DEATH_MAX_MS = 30000, DEATH_OUT_MS = 500;
-constexpr uint32_t WHITE = 0xFFFFFFFF, MUTED = 0xA79FC0FF, CARD = 0x110B1FE8, TILE = 0xFFFFFF10, RED = 0xFF3B5CFF;
+constexpr uint32_t WHITE = 0xFFFFFFFF, MUTED = 0xA79FC0FF;
 
 struct Death {
     std::string killer, weapon;
@@ -434,15 +435,6 @@ float ease(float t)  // быстро в начале, мягко в конце
     t = 1.f - std::clamp(t, 0.f, 1.f);
     return 1.f - t * t * t;
 }
-uint32_t mix(uint32_t a, uint32_t b, float t)
-{
-    uint32_t out = 0;
-    for (int shift = 0; shift < 32; shift += 8) {
-        const float from = static_cast<float>((a >> shift) & 0xFF), to = static_cast<float>((b >> shift) & 0xFF);
-        out |= static_cast<uint32_t>(from + (to - from) * std::clamp(t, 0.f, 1.f)) << shift;
-    }
-    return out;
-}
 // Прямоугольник со скруглёнными углами из полосок, которые не накладываются: прозрачность везде ровная.
 void round_rect(float x, float y, float w, float h, float radius, float aspect, uint32_t color)
 {
@@ -456,34 +448,10 @@ void round_rect(float x, float y, float w, float h, float radius, float aspect, 
     }
     drawRect(x, y + radius, w, h - radius * 2, color);
 }
-// Полоса закатных цветов: розовый → оранжевый → золотой.
-void sunset_line(float x, float y, float w, float h, float k)
-{
-    constexpr int PARTS = 36;
-    for (int i = 0; i < PARTS; ++i) {
-        const float t = (static_cast<float>(i) + .5f) / PARTS;
-        const uint32_t color = t < .5f ? mix(SUNSET[0], SUNSET[1], t * 2) : mix(SUNSET[1], SUNSET[2], t * 2 - 1);
-        drawRect(x + w * static_cast<float>(i) / PARTS, y, w / PARTS, h, alpha(color, k));
-    }
-}
-void shadowed(const std::string& text, float x, float y, float size, uint32_t color, int align, float k)
-{
-    drawText(text.c_str(), x + size * .035f, y + size * .06f, size, alpha(0x000000C0, k), align);
-    drawTextBold(text.c_str(), x, y, size, alpha(color, k), align);
-}
 // Размер текста, при котором он помещается в ширину room (в долях высоты экрана).
 float fitted(const std::string& text, float size, float room)
 {
     return std::min(size, room / (.58f * static_cast<float>(std::max<size_t>(glyphs(text), 1))));
-}
-std::string first_letter(const std::string& text)
-{
-    if (text.empty()) return "?";
-    size_t length = 1;
-    while (length < text.size() && (static_cast<unsigned char>(text[length]) & 0xC0) == 0x80) ++length;
-    auto letter = text.substr(0, length);
-    if (length == 1 && letter[0] >= 'a' && letter[0] <= 'z') letter[0] = static_cast<char>(letter[0] - 'a' + 'A');
-    return letter;
 }
 }  // namespace
 
@@ -517,117 +485,44 @@ void deathscreen_draw(bool alive)
     const float ms = static_cast<float>(age);
     const bool murdered = !death.killer.empty();
 
-    // Фон непрозрачный с первого же кадра: под ним идёт родная анимация смерти игры (WASTED), её не должно быть видно.
-    const float dim = out;
-    drawRect(0, 0, 1, 1, alpha(0x0B0514FF, dim));
-    // Закатное зарево снизу и поднимающиеся искры.
-    constexpr int GLOW = 40;
-    for (int i = 0; i < GLOW; ++i) {
-        const float t = static_cast<float>(i + 1) / GLOW;
-        drawRect(0, .55f + .45f * static_cast<float>(i) / GLOW, 1, .45f / GLOW,
-                 alpha(mix(0x7A1FA250, 0xFF4F7850, t), t * t * ease(ms / 900.f) * dim));
-    }
-    for (int i = 0; i < 28; ++i) {
-        const float life = static_cast<float>((age + static_cast<ULONGLONG>(i) * 977) % (3800 + i * 90)) / static_cast<float>(3800 + i * 90);
-        const float x = .02f + .96f * static_cast<float>((i * 61) % 97) / 97.f + .008f * std::sin(life * 9.f + static_cast<float>(i));
-        const float d = .003f + .0012f * static_cast<float>(i % 4);
-        drawEllipse(std::clamp(x, 0.f, .98f), .98f - life * .62f, d * aspect, d, .001f,
-                    alpha(i % 3 ? 0xFF8A3DB0 : 0xFF3E9AB0, std::sin(life * 3.1416f) * dim), TRUE);
-    }
-    // Тёмно-красные края и вспышка в первый миг.
-    constexpr int BANDS = 16;
-    constexpr float BAND = .016f;
-    for (int i = 0; i < BANDS; ++i) {
-        const float edge = 1.f - static_cast<float>(i) / BANDS;
-        const uint32_t color = alpha(0x4A0016D0, edge * edge * dim);
-        drawRect(0, BAND * static_cast<float>(i), 1, BAND, color);
-        drawRect(0, 1.f - BAND * static_cast<float>(i + 1), 1, BAND, color);
-    }
-    if (ms < 500) drawRect(0, 0, 1, 1, alpha(0xFF1E4696, (1.f - ms / 500.f) * out));
-
-    // Заголовок «падает» на место, вначале двоится красным и голубым.
-    const float land = ease(ms / 450.f);
-    const float title = .082f * (1.f + (1.f - land) * .55f), title_y = .15f - (title - .082f) * .5f;
-    const char* words = murdered ? "YOU WERE KILLED" : "YOU DIED";
-    const float shown = std::clamp(ms / 200.f, 0.f, 1.f) * out;
-    const float split = (1.f - land) * .02f * aspect + .0018f * aspect;
-    drawTextBold(words, .5f - split, title_y, title, alpha(0xFF1E46B0, shown), 1);
-    drawTextBold(words, .5f + split, title_y, title, alpha(0x35D0FF70, shown), 1);
-    drawTextBold(words, .5f, title_y + .006f, title, alpha(0x000000C0, shown), 1);
-    drawTextBold(words, .5f, title_y, title, alpha(WHITE, shown), 1);
-    const float line = .52f * aspect * ease((ms - 200.f) / 600.f);
-    if (line > .001f) sunset_line(.5f - line * .5f, .258f, line, .004f, out);
-
-    // Карточка выезжает снизу.
-    const float rise = ease((ms - 250.f) / 500.f);
+    // Небольшая полупрозрачная карточка чуть ниже центра: игру за ней видно, экран не затемняется.
+    const float rise = ease(ms / 350.f);
     const float k = rise * out;
     if (k <= 0) return;
-    const float card_w = .66f * aspect, card_h = murdered ? .43f : .19f;
-    const float left = .5f - card_w * .5f, top = .30f + (1.f - rise) * .07f;
-    const uint32_t tint = murdered ? nick_color(death.killer) : RED;
-    round_rect(left - .004f * aspect, top - .004f, card_w + .008f * aspect, card_h + .008f, .022f, aspect, alpha((tint & 0xFFFFFF00) | 0x38, k));
-    round_rect(left, top, card_w, card_h, .019f, aspect, alpha(CARD, k));
-    sunset_line(left + .02f * aspect, top, card_w - .04f * aspect, .004f, k);
+    const float card_w = .50f * aspect, card_h = murdered ? .112f : .085f;
+    const float left = .5f - card_w * .5f, top = .76f - card_h + (1.f - rise) * .03f;
+    const float pad = .020f * aspect, right = left + card_w - pad;
+    const uint32_t tint = murdered ? nick_color(death.killer) : WHITE;
+    round_rect(left, top, card_w, card_h, .014f, aspect, alpha(0x0D0A189E, k));
 
     if (!murdered) {
-        shadowed("NO ONE TO BLAME", .5f, top + .052f, .036f, WHITE, 1, k);
-        drawText("The city got you this time.", .5f, top + .115f, .021f, alpha(MUTED, k), 1);
+        drawTextBold("You died", left + pad, top + .014f, .026f, alpha(WHITE, k), 0);
+        drawText("No one to blame", left + pad, top + .050f, .018f, alpha(MUTED, k), 0);
     } else {
-        // Значок убийцы: первая буква ника в круге его цвета, от круга расходятся волны.
-        const float centre = top + .077f, size = .098f;
-        const auto circle = [&](float d, uint32_t color, float thickness, BOOL fill) {
-            drawEllipse(.5f - d * aspect * .5f, centre - d * .5f, d * aspect, d, thickness, color, fill);
-        };
-        for (int i = 0; i < 2; ++i) {
-            const float wave = static_cast<float>((age + static_cast<ULONGLONG>(i) * 800) % 1600) / 1600.f;
-            circle(size + wave * .04f, alpha(tint, (1.f - wave) * .55f * k), .002f, FALSE);
-        }
-        circle(size, alpha(tint, k), .001f, TRUE);
-        circle(size - .011f, alpha(0x1A1230FF, k), .001f, TRUE);
-        shadowed(first_letter(death.killer), .5f, centre - .029f, .055f, tint, 1, k);
+        drawText("Killed by", left + pad, top + .012f, .016f, alpha(MUTED, k), 0);
+        const float name = fitted(death.killer, .030f, .34f);
+        drawTextBold(death.killer.c_str(), left + pad, top + .033f + (.030f - name) * .5f, name, alpha(tint, k), 0);
 
-        drawText("K I L L E D   B Y", .5f, top + .143f, .016f, alpha(MUTED, k), 1);
-        shadowed(death.killer, .5f, top + .168f, fitted(death.killer, .054f, .6f), tint, 1, k);
-
-        // Три плитки: оружие, расстояние, здоровье убийцы.
-        const float gap = .012f * aspect, pad = .022f * aspect;
-        const float tile_w = (card_w - pad * 2 - gap * 2) / 3, tile_y = top + .248f, tile_h = .092f;
-        const auto tile = [&](int i, const char* label, const std::string& value, uint32_t color) {
-            const float x = left + pad + (tile_w + gap) * static_cast<float>(i);
-            round_rect(x, tile_y, tile_w, tile_h, .011f, aspect, alpha(TILE, k));
-            drawText(label, x + tile_w * .5f, tile_y + .015f, .0145f, alpha(MUTED, k), 1);
-            const float text = fitted(value, .028f, tile_w / aspect - .018f);
-            shadowed(value, x + tile_w * .5f, tile_y + .044f + (.028f - text) * .5f, text, color, 1, k);
-            return x;
-        };
-        tile(0, "WEAPON", death.weapon.empty() ? std::string("Unknown") : death.weapon, 0xFFD35AFF);
-        tile(1, "DISTANCE", death.meters < 0 ? std::string("-") : std::to_string(static_cast<int>(death.meters + .5f)) + " m", WHITE);
-        const int hp = std::clamp(death.health, 0, 100);
-        const uint32_t hp_color = hp > 60 ? 0x5CE69AFF : hp > 25 ? 0xFFC14DFF : RED;
-        const float x = tile(2, "KILLER HEALTH", death.health < 0 ? std::string("-") : std::to_string(hp) + "%", death.health < 0 ? WHITE : hp_color);
-        if (death.health >= 0) {
-            const float bar = tile_w - .03f * aspect, bar_x = x + .015f * aspect;
-            drawRect(bar_x, tile_y + .079f, bar, .005f, alpha(0xFFFFFF20, k));
-            const float full = bar * static_cast<float>(hp) / 100.f * ease((ms - 600.f) / 700.f);
-            if (full > .0005f) drawRect(bar_x, tile_y + .079f, full, .005f, alpha(hp_color, k));
-        }
-
-        // Счёт между вами за эту игру.
+        // Счёт между вами за эту игру: ваш слева, убийцы справа.
         const auto duel = duels[death.killer];
-        const float score_y = top + .372f;
-        drawRect(left + pad, top + .357f, card_w - pad * 2, .0012f, alpha(0xFFFFFF1C, k));
-        shadowed(std::to_string(duel.first) + " : " + std::to_string(duel.second), .5f, score_y, .031f, WHITE, 1, k);
-        drawTextBold("YOU", .5f - .075f * aspect, score_y + .007f, .019f, alpha(0x5CE69AFF, k), 2);
-        const float name = fitted(death.killer, .019f, .22f);
-        drawTextBold(death.killer.c_str(), .5f + .075f * aspect, score_y + .007f, name, alpha(tint, k), 0);
+        const float score_y = top + .028f;
+        drawTextBold(std::to_string(duel.second).c_str(), right, score_y, .028f, alpha(tint, k), 2);
+        drawTextBold(":", right - .028f * aspect, score_y, .028f, alpha(WHITE, k), 1);
+        drawTextBold(std::to_string(duel.first).c_str(), right - .040f * aspect, score_y, .028f, alpha(0x5CE69AFF, k), 2);
+
+        // Оружие, расстояние и здоровье убийцы одной строкой; чего не знаем, того не пишем.
+        std::string facts;
+        const auto add = [&](const std::string& part) { facts += (facts.empty() ? "" : "  \xC2\xB7  ") + part; };
+        if (!death.weapon.empty()) add(death.weapon);
+        if (death.meters >= 0) add(std::to_string(static_cast<int>(death.meters + .5f)) + " m");
+        if (death.health >= 0) add(std::to_string(std::clamp(death.health, 0, 100)) + "% health");
+        drawText(facts.c_str(), left + pad, top + .073f, fitted(facts, .018f, .46f), alpha(0xFFFFFFC8, k), 0);
     }
 
-    // Внизу: ждём возрождения — по дорожке бегает огонёк.
-    const float wait_y = top + card_h + .045f;
-    drawText(alive ? "BACK IN THE GAME" : "RESPAWNING...", .5f, wait_y, .019f, alpha(MUTED, k), 1);
-    const float track = .24f * aspect, spot = track * .3f;
-    const float swing = .5f - .5f * std::cos(static_cast<float>(age % 1800) / 1800.f * 6.2832f);
-    drawRect(.5f - track * .5f, wait_y + .036f, track, .004f, alpha(0xFFFFFF1C, k));
-    sunset_line(.5f - track * .5f + (track - spot) * swing, wait_y + .036f, spot, .004f, k);
+    // Тонкая полоска по нижнему краю заполняется, пока идёт возрождение.
+    const float done = alive ? 1.f : std::clamp(ms / static_cast<float>(DEATH_MIN_MS), 0.f, 1.f);
+    const float track = card_w - pad * 2, bar_y = top + card_h - .009f;
+    drawRect(left + pad, bar_y, track, .003f, alpha(0xFFFFFF24, k));
+    if (done > .001f) drawRect(left + pad, bar_y, track * done, .003f, alpha(SUNSET[0], k));
 }
 }  // namespace tv

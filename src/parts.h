@@ -82,6 +82,8 @@ namespace tv {
 // Каждый кадр: enabled — голос включён (слушать других); говорить — пока key зажата и can_talk.
 void voice_tick(coop::Lobby& lobby, bool enabled, bool can_talk, int key, const std::string& nick);
 void voice_volume(int percent);
+// Микрофон по имени из Windows ("" — по умолчанию) и его усиление в процентах.
+void voice_input(const std::string& device, int gain);
 void voice_stop();
 // Для панели игроков: идёт ли сейчас наш голос в эфир и говорит ли игрок с этим ником.
 bool voice_ready();

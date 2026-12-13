@@ -2026,7 +2026,7 @@ void Link::run()
                 const auto code = static_cast<uint8_t>(packet[5]);
                 if (code == ERR_GONE && online) { online = false; hello_at = 0; continue; }
                 if (code == ERR_RATE && !online) continue;
-                failure = code >= ERR_TAKEN && code <= ERR_GONE ? static_cast<Error>(code) : code == 6 ? ERR_SERVER_FULL : ERR_WRONG;
+                failure = code >= ERR_TAKEN && code <= ERR_GONE ? static_cast<Error>(code) : code == 6 ? ERR_SERVER_FULL : code == 7 ? ERR_NICK : code == 8 ? ERR_NICK_TAKEN : ERR_WRONG;
                 break;
             }
             uint32_t sid = 0;
@@ -2039,11 +2039,28 @@ void Link::run()
                         status_.traffic.jitter = jitter_step(status_.traffic.jitter, status_.rtt, rtt);
                         status_.rtt = rtt;
                     }
+                    if (online && !public_nick_.empty()) {  // потерялся пакет с ником - сервер без ника не держит
+                        auto presence = header(0x07, session);
+                        put(presence, static_cast<uint8_t>(member));
+                        put(presence, static_cast<uint8_t>(public_nick_.size()));
+                        raw(presence + public_nick_);
+                    }
                     if (online) {  // пинг для списка игроков в лаунчере
                         auto report = header(0x13, session);
                         put(report, static_cast<uint8_t>(member));
                         put(report, static_cast<uint16_t>(std::clamp(rtt, 0, 9999)));
                         raw(report);
+                        // Номер компьютера от лаунчера (хеш MAC-адреса), вместе с пингом: потерялся пакет - дойдёт следующий.
+                        char hex[40]{};
+                        if (GetEnvironmentVariableA("LEONIX_MACHINE_ID", hex, sizeof hex) == 32) {
+                            auto ident = header(0x14, session);
+                            put(ident, static_cast<uint8_t>(member));
+                            for (int i = 0; i < 16; ++i) {
+                                const char pair[3] = {hex[i * 2], hex[i * 2 + 1], 0};
+                                put(ident, static_cast<uint8_t>(std::strtoul(pair, nullptr, 16)));
+                            }
+                            raw(ident);
+                        }
                     }
                 }
                 continue;

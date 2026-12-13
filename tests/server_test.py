@@ -241,5 +241,55 @@ subscribe(again, again_wire, C, bytes([3] * 16))
 kept = [d for a, d in again_wire.take() if a == C and d[4] == relay.KILLED]
 check(len(kept) == 1 and "Бот 03".encode() in kept[0], "after a server restart a new listener gets the last kills")
 
+# the computer number: kept with the player, shown to nobody else, ignored by a stranger
+m_server, m_wire = kill_server()
+m_server.datagram_received(packet(relay.CREATE, struct.pack("<I", SID), VER), A)
+who = bytes(range(16))
+ident = packet(relay.IDENT, struct.pack("<IB", SID, 1), who)
+m_wire.take()
+m_server.datagram_received(ident, B)
+check(m_server.sessions[SID].members[1].machine == "", "a computer number from another address is ignored")
+m_server.datagram_received(ident, A)
+check(m_server.sessions[SID].members[1].machine == who.hex(), "the server keeps the player's computer number")
+check(not [d for _, d in m_wire.take() if who in d], "the computer number is sent to nobody")
+
+# only players with a nickname of their own stay
+n_server, n_wire = kill_server()
+
+
+def presence(mid, name, addr):
+    raw_name = name.encode()
+    n_server.datagram_received(packet(relay.PRESENCE, struct.pack("<IBB", SID, mid, len(raw_name)), raw_name), addr)
+
+
+def enter(addr, create=False):
+    n_server.datagram_received(packet(relay.CREATE if create else relay.JOIN, struct.pack("<I", SID), VER), addr)
+    return n_server.sessions[SID].member_of(addr)
+
+
+def told(code, addr):
+    return any(a == addr and d[4] == relay.ERROR and d[5] == code for a, d in n_wire.take())
+
+
+presence(enter(A, True), "Knoxeer", A)
+check(n_server.sessions[SID].members[1].nick == b"Knoxeer", "a player with an own nickname stays")
+for bad in ("Player", "player_25979", "Player 3", ""):
+    mid = enter(B)
+    n_wire.take()
+    presence(mid, bad, B)
+    check(told(relay.E_NICK, B) and not n_server.sessions[SID].member_of(B), f"refused without an own nickname: {bad!r}")
+mid = enter(B)
+n_wire.take()
+presence(mid, "KNOXEER", B)
+check(told(relay.E_NICK_TAKEN, B) and not n_server.sessions[SID].member_of(B), "a taken nickname is refused, capitals or not")
+presence(1, "Knoxeer", A)
+check(n_server.sessions[SID].member_of(A) == 1, "sending the same nickname again changes nothing")
+again_addr = (A[0], A[1] + 1)
+n_server.sessions[SID].members[1].seen -= relay.NICK_STALE + 1
+mid = enter(again_addr)
+presence(mid, "Knoxeer", again_addr)
+check(not n_server.sessions[SID].member_of(A) and n_server.sessions[SID].member_of(again_addr) == mid,
+      "the same player reconnecting replaces the silent connection")
+
 print(f"RESULT server checks, {failed} failed")
 sys.exit(1 if failed else 0)

@@ -333,7 +333,7 @@ bool take_auto_connect(AutoConnect* out);
 void put_auto_connect(const AutoConnect& in);
 
 enum class State { Off, Connecting, Online, Failed };
-enum Error { ERR_NONE, ERR_TAKEN, ERR_WRONG, ERR_FULL, ERR_RATE, ERR_GONE, ERR_ADDRESS, ERR_SOCKET, ERR_TIMEOUT, ERR_CRYPTO, ERR_LOST, ERR_SERVER_FULL };
+enum Error { ERR_NONE, ERR_TAKEN, ERR_WRONG, ERR_FULL, ERR_RATE, ERR_GONE, ERR_ADDRESS, ERR_SOCKET, ERR_TIMEOUT, ERR_CRYPTO, ERR_LOST, ERR_SERVER_FULL, ERR_NICK, ERR_NICK_TAKEN };
 
 // Сетевая диагностика: всё считается с начала подключения, скорость «в секунду» получает RateMeter.
 struct Traffic {

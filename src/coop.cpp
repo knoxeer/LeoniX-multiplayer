@@ -827,6 +827,8 @@ std::string status_text()
     case coop::ERR_WRONG: return tr("Wrong number or password");
     case coop::ERR_FULL: return tr("Session is full");
     case coop::ERR_SERVER_FULL: return tr("Server is full: all slots are taken");
+    case coop::ERR_NICK: return tr("Choose your own nickname to join this server");
+    case coop::ERR_NICK_TAKEN: return tr("This nickname is already taken on the server");
     case coop::ERR_RATE: return tr("Too many attempts, wait a minute");
     case coop::ERR_GONE: return tr("Session closed");
     case coop::ERR_ADDRESS: return tr("Server not found, check the address");
@@ -847,6 +849,8 @@ const char* error_text(coop::Error error)
     case coop::ERR_WRONG: return "wrong session number or password";
     case coop::ERR_FULL: return "the session is full";
     case coop::ERR_SERVER_FULL: return "the server is full";
+    case coop::ERR_NICK: return "choose your own nickname";
+    case coop::ERR_NICK_TAKEN: return "this nickname is already taken";
     case coop::ERR_RATE: return "too many attempts, wait a minute";
     case coop::ERR_GONE: return "the session was closed";
     case coop::ERR_ADDRESS: return "server not found";
@@ -916,7 +920,7 @@ void connect(bool create, uint32_t session, bool quiet = false)
         stay_public = session == coop::PUBLIC_SESSION;  // закрытая сессия — сами в общую игру не возвращаемся
         remember("coop_stay", stay_public);
     }
-    if (!link.start(server_address, create, session, password, show_public ? nickname : std::string())) {
+    if (!link.start(server_address, create, session, password, nickname)) {  // сервер не держит игроков без ника
         if (!quiet) notice(status_text());
         return;
     }
@@ -3889,7 +3893,10 @@ void tick()
         return connect(true, random_session());
     }
     // Общая игра сервера: не в сессии (связь оборвалась, код заменён, сервер перезапускался) — тихо входим снова.
-    if (stay_public && !launcher_pending && status.state != coop::State::Online && status.state != coop::State::Connecting &&
+    // Отказ из-за ника повторять бессмысленно, пока игрок его не сменит.
+    static std::string refused_nick;
+    if (status.state == coop::State::Failed && status.error == coop::ERR_NICK) refused_nick = nickname;
+    if (stay_public && !launcher_pending && status.state != coop::State::Online && status.state != coop::State::Connecting && nickname != refused_nick &&
         ctx.now >= rejoin_at) {
         rejoin_at = ctx.now + 15;
         std::string host;

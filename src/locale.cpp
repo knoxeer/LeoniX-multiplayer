@@ -173,6 +173,8 @@ static const Translation en_strings[] = {
     {"Журнал синхронизации на сервер", "Send sync log to the server"},
     {"Раз в 10 с мод пишет в LeoniX.log состояние сети и синхронизации (пинг, потери, буфер, ошибки позиции, машины, события). С этим включено тот же журнал уходит на сервер совместной игры, чтобы по нему улучшать синхронизацию. Чат и пароль туда не попадают.", "Every 10 s the mod writes the network and sync state (ping, loss, buffer, position errors, cars, events) to LeoniX.log. With this on, the same log is sent to the co-op server to improve sync. Chat and password are never included."},
     {"Сервер заполнен: все места заняты", "Server is full: all slots are taken"},
+    {"Чтобы зайти на сервер, придумайте свой ник", "Choose your own nickname to join this server"},
+    {"Этот ник на сервере уже занят", "This nickname is already taken on the server"},
     {"Машину ведёт %s", "%s is driving this car"},
     {"шаг", "walk"},
     {"бег", "run"},

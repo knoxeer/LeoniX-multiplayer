@@ -105,6 +105,7 @@ void welcome_draw()
 bool covering() { return covered || cover_off_at; }
 
 float panel_top = 1.f;  // верх списка игроков на этом кадре
+constexpr ULONGLONG TALK_SHOW_MS = 15000;
 
 void draw_players(float aspect, float bottom)
 {
@@ -118,6 +119,15 @@ void draw_players(float aspect, float bottom)
     const auto me = coop_nick();
     const bool here = coop_online(), voice = lobby_voice_on();
     const ULONGLONG now = GetTickCount64();
+    // Список нужен, чтобы видеть, кто говорит: в микрофон молчат дольше TALK_SHOW_MS — его нет.
+    static ULONGLONG talked_at = 0;
+    bool anyone = voice && voice_sending();
+    for (const auto& player : players) anyone = anyone || (voice && voice_speaking(player.nick));
+    if (anyone) talked_at = now;
+    if (!talked_at || now - talked_at > TALK_SHOW_MS) {
+        panel_top = bottom - EDGE;  // список убийств опускается на освободившееся место
+        return;
+    }
     size_t count = std::min(players.size(), SHOWN);
     const int unnamed = total - static_cast<int>(count);
     const size_t extra = (unnamed > 0 ? 1 : 0) + (here ? 0 : 1);

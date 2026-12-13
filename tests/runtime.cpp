@@ -1006,6 +1006,14 @@ int main()
         const auto has = [](const char* text) { return std::find(drawn_text.begin(), drawn_text.end(), text) != drawn_text.end(); };
         check(has("KILL FEED") && has("Vild") && has("[.50 Cal Pistol]") && has("Бот 03") && has("Бот 21") && has(tr("погиб").c_str()),
             "the kill feed shows killer, weapon and victim, and a death without a killer");
+        Sleep(15800);  // никто никого не убивает — табличка погасла
+        drawn_text.clear();
+        killfeed_draw();
+        check(drawn_text.empty(), "the kill feed is hidden after 15 seconds without kills");
+        killfeed_add("Vild", "Бот 03", 0x3053EF4Eu, true, false);
+        drawn_text.clear();
+        killfeed_draw();
+        check(has("KILL FEED"), "a new kill brings the kill feed back");
     }
     {
         // Экран смерти: убийца, оружие, расстояние, здоровье и счёт; смерть без убийцы — свой текст.
@@ -1018,13 +1026,13 @@ int main()
         deathscreen_draw(false);
         if (drawing) std::fclose(drawing);
         drawing = nullptr;
-        check(has("YOU WERE KILLED") && has("Knoxeer") && has(".50 Cal Pistol") && has("23 m") && has("64%") && has("1 : 1"),
+        check(has("Killed by") && has("Knoxeer") && has(".50 Cal Pistol  ·  23 m  ·  64% health") && has(":") && !has("YOU WERE KILLED"),
             "the death screen shows the killer, weapon, distance, health and the score between you");
         deathscreen_show("", 0, -1.f, -1);
         Sleep(900);
         drawn_text.clear();
         deathscreen_draw(false);
-        check(has("YOU DIED") && has("NO ONE TO BLAME") && !has("YOU WERE KILLED"), "a death without a killer has its own screen");
+        check(has("You died") && has("No one to blame") && !has("Killed by"), "a death without a killer has its own screen");
     }
     {
         // Запись поездки: сохраняется и читается без потерь, между точками — плавно, поворот — по короткой стороне.

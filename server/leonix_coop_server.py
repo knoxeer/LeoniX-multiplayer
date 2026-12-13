@@ -22,6 +22,8 @@
 #                 5 -> 0x92 SAVED (256 байт: what, key[16], model u64, count u8, count × item u32): запомнить модель
 #                      и надетые вещи. Ключ — постоянный секрет мода игрока, не номер запуска.
 #   0x07 PRESENCE session u32, member u8, nick_len u8, nick: показывать ник в списке игроков
+#   0x14 IDENT    session u32, member u8, machine[16]: номер компьютера игрока (хеш от MAC); пишется в журнал
+#                 сервера вместе с ником и IP, другим игрокам не отдаётся
 #   0x09 LISTEN   id[16], cookie[4], voice u8, нули до 32 байт  -> 0x8A HELLO; с верным cookie адрес слушает общий
 #                 чат, а с voice = 1 ещё и голос (лаунчер подписывается без голоса: не слышит и не говорит)
 #   0x0A SAY      id[16], cookie[4], nick (len u8 + UTF-8), text (len u8 + UTF-8)  -> 0x8B LINE всем слушателям
@@ -53,7 +55,7 @@
 #   0x81 WELCOME  session u32, member u8, max u8
 #   0x82 ERROR    code u8 (1 номер занят, 2 неверный номер или пароль, 3 сессия заполнена, 4 слишком часто,
 #                 6 сервер заполнен: игроков во всех сессиях уже --max-players,
-#                 5 вас нет в сессии)
+#                 5 вас нет в сессии, 7 нет своего ника (пусто или Player), 8 ник уже занят)
 #   0x83 ROSTER   session u32, host u8, count u8, members[count] u8
 #   0x86 INFO     version u8 = 3, max_members u8, sessions u16, players u16, затем строки name, mode, language
 #                 (каждая: len u8 + UTF-8), затем max_players u16 (0 — без ограничения)
@@ -93,6 +95,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import socket
 import struct
 import time
@@ -104,6 +107,7 @@ WELCOME, ERROR, ROSTER, PONG, INFO, PLAYERS, RULES, ONLINE = 0x81, 0x82, 0x83, 0
 QUERY_SIZES = {0: 64, 1: 512, 2: 1200, 3: 32, 4: 256, 5: 256, 6: 1200, 7: 1200}
 RTT, PINGS = 0x13, 0x96  # игрок сообщает свой пинг (session u32, member u8, мс u16); QUERY 7 -> count × (ник, пинг u16)
 ANNOUNCE, LISTED, SERVERS = 0x12, 0x94, 0x95
+IDENT = 0x14  # номер компьютера игрока (16 байт: отпечаток MAC-адреса, сам адрес не передаётся)
 ANNOUNCE_EVERY = 30     # секунд между отметками игрового сервера в каталоге
 ANNOUNCE_TIMEOUT = 100.0  # три пропущенные отметки — сервер исчезает из списка
 DIRECTORY_MAX, DIRECTORY_PER_IP = 1000, 8
@@ -118,6 +122,9 @@ KILLS_RECENT = 6        # сразу новому слушателю — сто�
 HELLO, LINE, VOICE_OUT, DENIED, RANGE = 0x8A, 0x8B, 0x8C, 0x8D, 0x8E
 DENY_RATE, DENY_BUSY = 1, 2
 E_TAKEN, E_WRONG, E_FULL, E_RATE, E_GONE, E_SERVER_FULL = 1, 2, 3, 4, 5, 6
+E_NICK, E_NICK_TAKEN = 7, 8
+NICK_TIMEOUT = 10.0   # без своего ника дольше не держим
+NICK_STALE = 4.0      # столько молчит прежнее соединение того же игрока, чтобы его можно было заменить
 VERSION = "1.9.0"
 GAME = "1.0.2.1"
 
@@ -176,6 +183,7 @@ class Member:
     def __init__(self, addr):
         self.addr, self.seen, self.joined, self.nick = addr, time.monotonic(), time.monotonic(), b""
         self.rtt = 0xFFFF  # пинг, который сообщил сам игрок; 0xFFFF — ещё не сообщал
+        self.machine = ""  # номер компьютера (IDENT); пусто — мод старой версии или запуск без лаунчера
         self.pos, self.pos_at = None, 0.0
         self.reports = Bucket(3.0, 16)  # кусков журнала в секунду
         self.far_sent = {}  # от кого -> когда переслали последний дальний кадр
@@ -238,6 +246,11 @@ class Session:
             if member.addr == addr:
                 return mid
         return 0
+
+
+def own_nick(nick):
+    """Свой ли это ник: пустой и «Player» с номером или без - нет."""
+    return bool(nick) and not re.fullmatch(r"player[ _-]?\d*", nick, re.IGNORECASE)
 
 
 def clean(raw, limit):
@@ -539,6 +552,24 @@ class Relay(asyncio.DatagramProtocol):
         packet = struct.pack("<IBB", session.sid, session.host, len(ids)) + bytes(ids)
         for member in session.members.values():
             self.send(member.addr, ROSTER, packet)
+
+    def refuse(self, session, mid, code, why):
+        member = session.members.get(mid)
+        if member:
+            self.send(member.addr, ERROR, bytes([code]))
+            self.drop(session, mid, why)
+
+    def claim_nick(self, session, mid, nick):
+        """Свободен ли ник на всём сервере. Замолчавшее соединение с того же IP - это он же, переподключается."""
+        me, now, wanted = session.members[mid], time.monotonic(), nick.casefold()
+        for other in list(self.sessions.values()):
+            for number, member in list(other.members.items()):
+                if member is me or member.nick.decode("utf-8", "ignore").casefold() != wanted:
+                    continue
+                if member.addr[0] != me.addr[0] or now - member.seen <= NICK_STALE:
+                    return False
+                self.drop(other, number, "replaced")
+        return True
 
     def drop(self, session, mid, why):
         if mid not in session.members:
@@ -1050,7 +1081,19 @@ class Relay(asyncio.DatagramProtocol):
             member.rtt = min(struct.unpack_from("<H", data, 10)[0], 9999)
         elif kind == PRESENCE and len(data) >= 11 and len(data) == 11 + data[10] and data[10] <= 24:
             nick = data[11:].decode("utf-8", "ignore")
-            member.nick = text("".join(c for c in nick if c.isprintable()).strip(), 24)
+            nick = "".join(c for c in nick if c.isprintable()).strip()
+            if not own_nick(nick):
+                return self.refuse(session, mid, E_NICK, "no nickname of its own")
+            if not self.claim_nick(session, mid, nick):
+                return self.refuse(session, mid, E_NICK_TAKEN, "nickname taken")
+            member.nick = text(nick, 24)
+        elif kind == IDENT and len(data) == 26:
+            machine = data[10:26].hex()
+            if machine != member.machine:  # приходит постоянно, в журнал - один раз
+                member.machine = machine
+                logging.info("session %06d: member %d is %r, ip %s, machine %s", session.sid, mid,
+                             member.nick.decode("utf-8", "ignore"), addr[0], machine)
+                self.trace(session, "ident", member=mid, nick=member.nick.decode("utf-8", "ignore"), machine=machine)
         elif kind == LEAVE:
             self.drop(session, mid, "left")
 
@@ -1080,6 +1123,8 @@ class Relay(asyncio.DatagramProtocol):
                 for mid, member in list(session.members.items()):
                     if now - member.seen > MEMBER_TIMEOUT:
                         self.drop(session, mid, "timeout")
+                    elif not member.nick and now - member.joined > NICK_TIMEOUT:
+                        self.refuse(session, mid, E_NICK, "no nickname")
             for addr, item in list(self.listeners.items()):
                 if now - item.seen > LISTEN_TIMEOUT:
                     del self.listeners[addr]
